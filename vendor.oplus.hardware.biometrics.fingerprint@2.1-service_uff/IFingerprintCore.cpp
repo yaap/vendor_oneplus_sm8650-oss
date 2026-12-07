@@ -208,7 +208,14 @@ int IFingerprintCore::getFeature(WorkMode mode, uint32_t arg, int32_t* result) {
 }
 
 int IFingerprintCore::captureImg(WorkMode mode, uint32_t retryIndex, CaptureResult* result) {
-    auto request = makeRequest(TaCmd::Capture, 0xb8);
+    // makeRequest() returns a thread-local scratch buffer. The touch-up retry
+    // below calls makeRequest() again for TouchUpStatus, so keep the capture
+    // command in a local buffer; otherwise the retry would send a TouchUpStatus
+    // header with a Capture payload and can take the TA down.
+    auto scratch = makeRequest(TaCmd::Capture, 0xb8);
+    std::array<uint8_t, 0xb8> capture = {};
+    std::copy(scratch.begin(), scratch.end(), capture.begin());
+    auto request = std::span<uint8_t>(capture.data(), capture.size());
     writeU32(request, 0x30, retryIndex);
     writeU32(request, 0x34, static_cast<uint32_t>(mode));
 

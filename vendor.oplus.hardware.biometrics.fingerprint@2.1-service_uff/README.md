@@ -314,11 +314,14 @@ start carries the panel's maximum brightness, read from
 `/sys/kernel/oplus_display/max_brightness` the way the vendor's factory-test
 state is.
 
-A completed enrollment saves the template (`EnrollSaveTemplate`, 2009) before
-the framework is told it finished, then refreshes the enrollment list, exactly
-where the vendor does both. A failed save fails the enrollment instead of being
-reported as done, and `EnrollFinish` (2102) stays on the failure paths, which
-is the only place the vendor sends it.
+A completed enrollment saves the template (`EnrollSaveTemplate`, 2009), then
+refreshes the enrollment list. AIDL has no HIDL `postEnroll()` callback, so the
+HAL sends the equivalent `EnrollFinish` (2102) itself before the final
+enrollment-progress callback. This closes the TA enrollment session before the
+framework can react to `remaining == 0`; otherwise the next enrollment would
+inherit `remaining == 0`, save a template on its first touch, and can take the
+TA down. A failed save fails the enrollment instead of being reported as done;
+the failure path sends `EnrollFinish` before `Cancel`.
 
 A tap that ends while the TA is capturing makes the capture response set its
 `need_touch_up` flag; the HAL then sends `TouchUpStatus` (2209) and runs the

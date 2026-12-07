@@ -65,8 +65,13 @@ int OpticalCore::abortEnroll(int ret) {
     // every later touch is rejected.
     reportError(isCancelled() ? FingerprintMsg::kErrorCanceled
                               : FingerprintMsg::kErrorUnableToProcess);
-    enrollFinish();
-    cancel();
+    // A transport failure means there is no live TA to finish or cancel. The
+    // controller recovery path restarts it; sending more commands would only
+    // produce another cascade of -14 errors.
+    if (ret != kTaSendFailed) {
+        enrollFinish();
+        cancel();
+    }
     return ret;
 }
 
@@ -75,7 +80,10 @@ int OpticalCore::abortAuth(int ret) {
     // what releases the operation there.
     reportError(isCancelled() ? FingerprintMsg::kErrorCanceled
                               : FingerprintMsg::kErrorUnableToProcess);
-    authenticateFinish();
+    // The TA is gone after a transport failure; recovery owns the restart.
+    if (ret != kTaSendFailed) {
+        authenticateFinish();
+    }
     return ret;
 }
 
@@ -150,15 +158,9 @@ int OpticalCore::enrollDown() {
         mContext->perf().mark("save");
     }
 
-    if (mNotify != nullptr) {
-        mNotify->checkAcquiredInfo(acquired);
-        mNotify->notifyEnrollResult(fid, mGroupId, remaining);
-    }
-    mContext->perf().mark("notify");
-
     if (remaining <= 0) {
-        // The vendor refreshes the enrollment list once the framework has been
-        // told the enrollment is done; the TA answers with what it stored.
+        // The vendor refreshes the enrollment list once the template is saved;
+        // the TA answers with what it stored.
         std::vector<uint32_t> fingerIds;
         const int enumerateRet = enumerate(&fingerIds);
         if (enumerateRet != 0) {
@@ -168,6 +170,25 @@ int OpticalCore::enrollDown() {
         }
     }
     mContext->perf().mark("enumerate");
+
+    if (remaining <= 0) {
+        // AIDL has no HIDL postEnroll() callback. Close the TA enrollment
+        // session here, before the final progress callback, so the framework
+        // cannot close the session and race a Cancel ahead of EnrollFinish.
+        // Without this the next enrollment inherits remaining=0 from the
+        // previous session and saves a template on its first touch.
+        const int finishRet = enrollFinish();
+        if (finishRet != 0) {
+            LOG(WARNING) << "OpticalCore: cannot finish the enroll session: " << finishRet;
+        }
+    }
+    mContext->perf().mark("finish");
+
+    if (mNotify != nullptr) {
+        mNotify->checkAcquiredInfo(acquired);
+        mNotify->notifyEnrollResult(fid, mGroupId, remaining);
+    }
+    mContext->perf().mark("notify");
 
     return 0;
 }
