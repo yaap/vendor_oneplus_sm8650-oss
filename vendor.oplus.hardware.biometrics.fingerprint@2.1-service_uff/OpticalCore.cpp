@@ -36,6 +36,10 @@ uint64_t elapsedUs(std::chrono::steady_clock::time_point start) {
                     std::chrono::steady_clock::now() - start)
                     .count());
 }
+
+bool taTransportLost(int ret) {
+    return ret == kTaSendFailed || ret == kTaStaleCommand;
+}
 }  // namespace
 
 OpticalCore::OpticalCore(HalContext* context) : IFingerprintCore(context) {}
@@ -67,8 +71,9 @@ int OpticalCore::abortEnroll(int ret) {
                               : FingerprintMsg::kErrorUnableToProcess);
     // A transport failure means there is no live TA to finish or cancel. The
     // controller recovery path restarts it; sending more commands would only
-    // produce another cascade of -14 errors.
-    if (ret != kTaSendFailed) {
+    // produce another cascade of -14 errors. A stale command from before the
+    // restart gets the same treatment.
+    if (!taTransportLost(ret)) {
         enrollFinish();
         cancel();
     }
@@ -81,7 +86,7 @@ int OpticalCore::abortAuth(int ret) {
     reportError(isCancelled() ? FingerprintMsg::kErrorCanceled
                               : FingerprintMsg::kErrorUnableToProcess);
     // The TA is gone after a transport failure; recovery owns the restart.
-    if (ret != kTaSendFailed) {
+    if (!taTransportLost(ret)) {
         authenticateFinish();
     }
     return ret;
@@ -186,7 +191,7 @@ int OpticalCore::enrollDown() {
 
     if (mNotify != nullptr) {
         mNotify->checkAcquiredInfo(acquired);
-        mNotify->notifyEnrollResult(fid, mGroupId, remaining);
+        mNotify->notifyEnrollResult(fid, mGroupId.load(), remaining);
     }
     mContext->perf().mark("notify");
 
@@ -301,15 +306,17 @@ int OpticalCore::authenticateDown() {
     // operation waits for it, so the TA still sees one operation at a time.
     if (mNotify != nullptr) {
         if (fingerId > 0) {
-            mNotify->notifyAuthResult(static_cast<uint32_t>(fingerId), mGroupId, token);
+            mNotify->notifyAuthResult(static_cast<uint32_t>(fingerId), mGroupId.load(), token);
         } else {
             mNotify->checkAcquiredInfo(result);
-            mNotify->notifyAuthResult(0, mGroupId, token);
+            mNotify->notifyAuthResult(0, mGroupId.load(), token);
         }
     }
     mContext->perf().mark("result");
 
-    authenticateFinish();
+    if (!taTransportLost(ret)) {
+        authenticateFinish();
+    }
     mContext->perf().mark("finish");
 
     return ret;

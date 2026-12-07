@@ -67,12 +67,16 @@ int IFingerprintCore::sendTa(std::span<uint8_t> buffer) {
         return -1;
     }
     const auto start = std::chrono::steady_clock::now();
-    const int ret = mContext->ca()->sendCommand(buffer);
+    FpCa* const ca = mContext->ca();
+    const int ret = ca->sendCommand(buffer);
     const uint64_t durationUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - start)
                     .count());
     mContext->perf().recordTa(readU32(buffer, 0x04), durationUs);
+    if (ret == kTaSendFailed && !ca->inRecoveryThread()) {
+        mContext->requestTaRecovery();
+    }
     return ret;
 }
 
@@ -119,8 +123,12 @@ int IFingerprintCore::init() {
 
     FingerprintConfig* config = mContext->config();
     if (config != nullptr && config->hmacKeyGate()) {
-        if (mContext->ca()->sendHmacKeyToFpta() != 0) {
+        const int hmacRet = mContext->ca()->sendHmacKeyToFpta();
+        if (hmacRet != 0) {
             LOG(WARNING) << "IFingerprintCore: HMAC key transfer failed";
+            if (hmacRet == kTaSendFailed || mContext->ca()->transportFailed()) {
+                return kTaSendFailed;
+            }
         }
     }
     return 0;
@@ -129,14 +137,25 @@ int IFingerprintCore::init() {
 int IFingerprintCore::setActiveGroup(uint32_t groupId, const char* path) {
     auto request = makeRequest(TaCmd::SetActiveGroup, 0x100);
     writeU32(request, 0x30, groupId);
-    if (path != nullptr && strlen(path) <= 0x7f) {
-        memcpy(request.data() + 0x34, path, strlen(path));
+    const size_t pathLength = path != nullptr ? strlen(path) : 0;
+    if (path != nullptr && pathLength <= 0x7f) {
+        memcpy(request.data() + 0x34, path, pathLength);
     }
     const int ret = sendTa(request);
     if (ret == 0) {
-        mGroupId = groupId;
+        mGroupId.store(groupId, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mGroupMutex);
+        std::memset(mGroupPath.data(), 0, mGroupPath.size());
+        if (path != nullptr && pathLength <= 0x7f) {
+            std::memcpy(mGroupPath.data(), path, pathLength);
+        }
     }
     return ret;
+}
+
+std::string IFingerprintCore::groupPath() const {
+    std::lock_guard<std::mutex> lock(mGroupMutex);
+    return std::string(mGroupPath.data());
 }
 
 int IFingerprintCore::preEnroll() {

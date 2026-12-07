@@ -128,6 +128,10 @@ int QseeCa::doStartTa(TaName name) {
         LOG(ERROR) << "QseeCa: invalid TA index " << static_cast<int>(name);
         return -1;
     }
+    // Serialize the handle replacement with sends and shutdown. Non-recovery
+    // commands are gated during a restart anyway; this also keeps any command
+    // that observes the handle from racing the transition.
+    std::lock_guard<std::mutex> lock(mMutex);
     const std::string appName(ta);
     for (const char* path : kTaFirmwarePaths) {
         mHandle = nullptr;
@@ -173,7 +177,7 @@ void QseeCa::freePayloadBuffer() {
 }
 
 int QseeCa::doSendCommand(std::span<uint8_t> buffer) {
-    if (buffer.empty() || mHandle == nullptr) {
+    if (buffer.empty()) {
         return -1;
     }
 
@@ -188,6 +192,20 @@ int QseeCa::doSendCommand(std::span<uint8_t> buffer) {
     const uint32_t allocated = alignPage(total);
 
     std::lock_guard<std::mutex> lock(mMutex);
+    // A command may have passed FpCa's gate just before recovery started and
+    // then waited for this mutex. Re-check under the mutex so it cannot slip
+    // into the fresh TA between start_app and the config/core restore.
+    if (!inRecoveryThread() &&
+        (!mTaReady.load(std::memory_order_acquire) ||
+         mTransportFailed.load(std::memory_order_acquire))) {
+        return kTaSendFailed;
+    }
+    if (!inRecoveryThread() && !commandGenerationCurrent()) {
+        return kTaStaleCommand;
+    }
+    if (mHandle == nullptr) {
+        return -1;
+    }
     if (managePayloadBuffer(allocated) != 0) {
         LOG(ERROR) << "QseeCa: payload dma-buf allocation failed";
         return -1;
@@ -224,6 +242,10 @@ int QseeCa::doSendCommand(std::span<uint8_t> buffer) {
     memcpy(buffer.data(), payload, length);
 
     if (ret != 0) {
+        // Mark the handle dead while still holding mMutex. The recovery thread
+        // takes the same lock in doCloseTa(), so it cannot clear the state and
+        // race this failure back in after a restart.
+        mTransportFailed.store(true, std::memory_order_release);
         LOG(ERROR) << "QseeCa: send_modified_cmd failed: " << ret;
         return kTaSendFailed;
     }

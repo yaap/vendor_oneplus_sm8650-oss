@@ -196,6 +196,30 @@ uff_silead, uff_egis, uff_fpc, uff_qcom`. `waffle` ships `uff_gx.*` / `uff_spi.*
 firmware, so `uff_gx` is selected. Search paths: `/odm/vendor/firmware`,
 `/odm/firmware`, `/vendor/firmware`.
 
+### Transport failure recovery
+
+A failed `QSEECom_send_modified_cmd` (the `-14` / `-EFAULT` cascade seen when
+the TA is left in a bad enrollment state) is not recoverable by retrying the
+same handle: every later command on it fails the same way, so authentication
+stays dead until the HAL process restarts. `FpCa` reports such a failure as
+`kTaSendFailed` and keeps a transport gate closed. The failing operation still
+reports its error to the framework but skips its TA abort commands
+(`EnrollFinish`/`Cancel`/`AuthenticateFinish`), so it does not add more failed
+sends.
+
+`HalContext` runs a dedicated recovery thread for this. It waits for the touch
+worker to leave the core, closes the old TA session and starts it again on the
+same CA object, restores the TA configuration (`SetBaseConfig` and the config
+queries), reruns `IFingerprintCore::init` (calibration and the HMAC key), and
+rebinds the last active group. Commands from other threads fail fast while this
+runs; session operations wait on `HalContext::waitForTaReady` before they touch
+the TA, and the setup commands (`Enroll`, `Authenticate`, group bind) are
+checked, so an operation does not continue on a half-restored TA. A command
+that entered the transport just before the restart carries the old TA
+generation and is discarded rather than delivered to the new session. If two
+restart attempts fail, the process exits (`_exit(EXIT_FAILURE)`) and init
+restarts `fps_hal`, which is the last-resort fallback.
+
 ### HMAC key (`QseeCa::sendHmacKeyToFpta`)
 
 Loads `keymaster64` from `odm/vendor/firmware`, sends `{0x205, 0x2}` (8 bytes) with a
@@ -217,7 +241,8 @@ sensor, replacing it on a user switch, so no later command has to rebind:
 without the bind, a work-profile session would read and delete the primary
 user's templates. The framework reconciles its own records against
 that list and removes templates it does not know, which is how enrollments
-left behind by another ROM are cleaned up.
+left behind by another ROM are cleaned up. A TA restart restores this group
+binding together with the rest of the TA state.
 
 ---
 
@@ -321,7 +346,8 @@ enrollment-progress callback. This closes the TA enrollment session before the
 framework can react to `remaining == 0`; otherwise the next enrollment would
 inherit `remaining == 0`, save a template on its first touch, and can take the
 TA down. A failed save fails the enrollment instead of being reported as done;
-the failure path sends `EnrollFinish` before `Cancel`.
+the failure path sends `EnrollFinish` before `Cancel`, unless the transport
+itself has failed (recovery restarts the TA in that case).
 
 A tap that ends while the TA is capturing makes the capture response set its
 `need_touch_up` flag; the HAL then sends `TouchUpStatus` (2209) and runs the
@@ -341,7 +367,9 @@ or the touch arrives after the ten-second pre-arm window, it sends
 `AuthenticateStart` itself. Cancelling a session forwards `Cancel` (2019),
 which aborts the operation inside the algorithm; a failed enroll ends the
 session with `EnrollFinish` (2102) and then cancels, a failed authenticate
-ends with `AuthenticateFinish` (2071) — the vendor's failure sequences.
+ends with `AuthenticateFinish` (2071) — the vendor's failure sequences. A
+transport failure skips them: the TA is dead and is being restarted, so the
+abort commands would only fail too.
 
 A successful compare returns the packed `hw_auth_token_t` at `+0x88`. The
 session converts it to the AIDL token (a fingerprint token is host ordered,

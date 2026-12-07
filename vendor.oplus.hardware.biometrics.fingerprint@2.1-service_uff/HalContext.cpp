@@ -16,6 +16,11 @@
 
 #include <android-base/logging.h>
 
+#include <chrono>
+#include <cstdlib>
+#include <string>
+#include <unistd.h>
+
 namespace android {
 namespace fingerprint {
 
@@ -36,10 +41,15 @@ int HalContext::selectAndStartTa() {
             TaName::UffQcom,
     };
 
-    mCa = std::unique_ptr<FpCa>(createCa("qsee"));
+    // The CA object owns the transport state (recovery gate, generation) and
+    // is handed out as a raw pointer, so recovery restarts the TA on the same
+    // instance instead of replacing it under the other threads.
     if (mCa == nullptr) {
-        LOG(ERROR) << "HalContext: failed to create CA backend";
-        return -1;
+        mCa = std::unique_ptr<FpCa>(createCa("qsee"));
+        if (mCa == nullptr) {
+            LOG(ERROR) << "HalContext: failed to create CA backend";
+            return -1;
+        }
     }
 
     for (TaName candidate : kCandidates) {
@@ -217,6 +227,167 @@ void HalContext::waitForWorkIdle() {
     mWorkDoneCond.wait(lock, [this] { return !mWorkActive; });
 }
 
+bool HalContext::waitForTaReady(int timeoutMs) {
+    std::unique_lock<std::mutex> lock(mRecoveryMutex);
+    return mRecoveryCond.wait_for(
+            lock, std::chrono::milliseconds(timeoutMs),
+            [this] { return mTaReady; });
+}
+
+void HalContext::requestTaRecovery() {
+    if (mCa != nullptr && mCa->inRecoveryThread()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mRecoveryMutex);
+    if (!mRecoveryRunning) {
+        LOG(ERROR) << "HalContext: TA transport failure with no recovery thread";
+        return;
+    }
+    // The first failure takes the TA offline and schedules one restart.
+    // Repeated failures from the operation that is unwinding are ignored.
+    if (!mTaReady) {
+        return;
+    }
+    mTaReady = false;
+    mRecoveryRequested = true;
+    mRecoveryCond.notify_all();
+}
+
+void HalContext::startRecoveryThread() {
+    std::lock_guard<std::mutex> lock(mRecoveryMutex);
+    if (mRecoveryRunning) {
+        return;
+    }
+    mRecoveryRunning = true;
+    mRecoveryRequested = false;
+    mTaReady = true;
+    mRecoveryThread = std::thread(&HalContext::recoveryThreadLoop, this);
+}
+
+void HalContext::stopRecoveryThread() {
+    {
+        std::lock_guard<std::mutex> lock(mRecoveryMutex);
+        if (!mRecoveryRunning && !mRecoveryThread.joinable()) {
+            return;
+        }
+        mRecoveryRunning = false;
+        mRecoveryRequested = false;
+    }
+    mRecoveryCond.notify_all();
+    if (mRecoveryThread.joinable()) {
+        mRecoveryThread.join();
+    }
+}
+
+void HalContext::recoveryThreadLoop() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(mRecoveryMutex);
+            mRecoveryCond.wait(lock, [this] {
+                return !mRecoveryRunning || mRecoveryRequested;
+            });
+            if (!mRecoveryRunning) {
+                return;
+            }
+            mRecoveryRequested = false;
+        }
+
+        if (!recoverTa()) {
+            LOG(ERROR) << "HalContext: TA recovery failed; exiting for init restart";
+            _exit(EXIT_FAILURE);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mRecoveryMutex);
+            mTaReady = true;
+        }
+        mRecoveryCond.notify_all();
+        LOG(INFO) << "HalContext: TA recovery complete (TA=" << taNameToString(mTaName) << ")";
+    }
+}
+
+bool HalContext::recoverTa() {
+    if (mCa == nullptr || mCore == nullptr || mConfig == nullptr) {
+        return false;
+    }
+
+    mCa->beginRecovery();
+
+    // A worker may be waiting for UI_READY when a concurrent command discovers
+    // the dead transport. Wake it and let it leave the core before closing the
+    // TA. The failing operation's abort path skips TA commands once the
+    // transport is marked failed, so this does not cascade.
+    if (mCommon != nullptr) {
+        mCommon->cancelUiready();
+    }
+    // Drop the work mode before the worker drains so a touch posted during the
+    // restart is not dispatched into a dead TA. The in-flight operation has
+    // already failed and its abort path skips TA commands.
+    mCore->setWorkMode(WorkMode::Idle);
+    waitForWorkIdle();
+    disableUireadyReuse();
+    if (mDevice != nullptr) {
+        mDevice->setTpEnabled(false);
+    }
+
+    const uint32_t groupId = mCore->groupId();
+    const std::string groupPath = mCore->groupPath();
+
+    bool recovered = false;
+    for (int attempt = 0; attempt < 2 && !recovered; ++attempt) {
+        LOG(INFO) << "HalContext: TA recovery attempt " << (attempt + 1);
+
+        if (mCa->closeTa() != 0) {
+            LOG(WARNING) << "HalContext: TA shutdown during recovery failed";
+        }
+        if (selectAndStartTa() != 0) {
+            LOG(ERROR) << "HalContext: cannot restart the TA";
+            usleep(100 * 1000);
+            continue;
+        }
+        if (mConfig->taConfigInit(mCa.get()) != 0) {
+            LOG(ERROR) << "HalContext: cannot restore the TA configuration";
+            mCa->closeTa();
+            usleep(100 * 1000);
+            continue;
+        }
+        if (mCore->init() != 0 || mCa->transportFailed()) {
+            LOG(ERROR) << "HalContext: cannot restore the TA core state";
+            mCa->closeTa();
+            usleep(100 * 1000);
+            continue;
+        }
+
+        // A fresh TA session has no active group. Restore the last one so an
+        // existing session's next enroll/authenticate targets the right store.
+        if (!groupPath.empty()) {
+            const int groupRet = mCore->setActiveGroup(groupId, groupPath.c_str());
+            if (groupRet != 0) {
+                // The session bound this group when it was created and will
+                // not bind it again. Continuing without it could make the
+                // session read another user's store, so retry the restart; if
+                // that keeps failing, exit and let the framework create a new
+                // session after the HAL restarts.
+                LOG(ERROR) << "HalContext: cannot restore the active group: " << groupRet;
+                mCa->closeTa();
+                usleep(100 * 1000);
+                continue;
+            }
+        }
+
+        recovered = true;
+    }
+
+    mCore->setWorkMode(WorkMode::Idle);
+    if (mCommon != nullptr) {
+        mCommon->cancelUiready();
+    }
+    disableUireadyReuse();
+    mCa->endRecovery(recovered);
+    return recovered;
+}
+
 int HalContext::init() {
     if (mInitialized) {
         return 0;
@@ -278,6 +449,7 @@ int HalContext::init() {
     // touch that arrives in this last instant is dropped by postTouchDown()
     // rather than dispatched without a core.
     startWorkThread();
+    startRecoveryThread();
 
     mInitialized = true;
     LOG(INFO) << "HalContext: initialised (TA=" << taNameToString(mTaName) << ")";
@@ -285,6 +457,10 @@ int HalContext::init() {
 }
 
 int HalContext::deinit() {
+    // The recovery thread can still be using the CA/core. Stop and join it
+    // before tearing either down.
+    stopRecoveryThread();
+
     if (mDevice != nullptr) {
         mDevice->setIrqEnabled(false);
         mDevice->setIntr3Enabled(false);

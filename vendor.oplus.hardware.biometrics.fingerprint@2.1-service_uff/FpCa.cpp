@@ -16,6 +16,13 @@
 namespace android {
 namespace fingerprint {
 
+namespace {
+// Set only on the dedicated recovery thread. It lets the restart sequence
+// bypass the transport gate while every other thread is rejected.
+thread_local bool t_recoveryThread = false;
+thread_local uint32_t t_commandGeneration = 0;
+}  // namespace
+
 std::string_view taNameToString(TaName name) {
     switch (name) {
         case TaName::UffSpi:
@@ -49,9 +56,38 @@ std::string_view taNameToString(TaName name) {
 
 FpCa::FpCa(std::string_view name) : mName(name) {}
 
+bool FpCa::inRecoveryThread() const {
+    return t_recoveryThread;
+}
+
+bool FpCa::commandGenerationCurrent() const {
+    return t_commandGeneration == mGeneration.load(std::memory_order_acquire);
+}
+
+void FpCa::beginRecovery() {
+    t_recoveryThread = true;
+    // Invalidate every command that passed the gate before this restart. Such
+    // a command may still be waiting for the QSEECom mutex; it must fail rather
+    // than run against the fresh TA.
+    mGeneration.fetch_add(1, std::memory_order_acq_rel);
+    mTaReady.store(false, std::memory_order_release);
+}
+
+void FpCa::endRecovery(bool success) {
+    mTransportFailed.store(!success, std::memory_order_release);
+    mTaReady.store(success, std::memory_order_release);
+    t_recoveryThread = false;
+}
+
 int FpCa::startTa(TaName name) {
     const int ret = doStartTa(name);
     mStarted = (ret == 0);
+    if (ret == 0) {
+        // A freshly started TA has no failed transport. Without this a
+        // recovery attempt that failed once would still look failed on the
+        // next attempt even after a clean restart.
+        mTransportFailed.store(false, std::memory_order_release);
+    }
     return ret;
 }
 
@@ -67,6 +103,16 @@ int FpCa::closeTa() {
 int FpCa::sendCommand(std::span<uint8_t> buffer) {
     if (buffer.empty()) {
         return -1;
+    }
+    // Capture the TA generation before the readiness gate. A command that
+    // entered before a restart must stay marked stale even if the recovery
+    // finishes before it reaches the transport, or it would run against the
+    // restarted TA with state from the old session.
+    t_commandGeneration = mGeneration.load(std::memory_order_acquire);
+    if (!inRecoveryThread() &&
+        (!mTaReady.load(std::memory_order_acquire) ||
+         mTransportFailed.load(std::memory_order_acquire))) {
+        return kTaSendFailed;
     }
     if (!mStarted) {
         LOG(ERROR) << "FpCa: TA not loaded";

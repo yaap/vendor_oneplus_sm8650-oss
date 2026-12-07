@@ -44,6 +44,17 @@ class HalContext {
     // operation that is still cleaning up.
     void waitForWorkIdle();
 
+    // Blocks until the TA is ready after a transport failure. Returns false
+    // when recovery is still running at the timeout. Session operations use it
+    // so a touch that arrives during recovery is retried rather than losing
+    // its enroll/authenticate session setup.
+    bool waitForTaReady(int timeoutMs);
+
+    // Requests an in-process TA restart after a transport failure. Single
+    // flight: the first failing command schedules recovery, later failures
+    // while recovery is active are ignored.
+    void requestTaRecovery();
+
     // Hands a display touch to the operation worker. The driver reader and the
     // AIDL pointer path both come through here.
     void postTouchDown(PerfTrace::Source source);
@@ -80,6 +91,15 @@ class HalContext {
     void stopWorkThread();
     void workThreadLoop();
 
+    // TA transport-failure recovery. The in-process restart closes and starts
+    // the TA, restores its config, core state and active group, then lets
+    // waiting session operations continue. If that fails the service exits so
+    // init restarts the whole HAL.
+    void startRecoveryThread();
+    void stopRecoveryThread();
+    void recoveryThreadLoop();
+    bool recoverTa();
+
     std::unique_ptr<FpCa> mCa;
     std::unique_ptr<Device> mDevice;
     std::unique_ptr<FingerprintCommon> mCommon;
@@ -103,6 +123,13 @@ class HalContext {
     bool mWorkRunning = false;
     bool mTouchPending = false;
     bool mWorkActive = false;
+
+    std::thread mRecoveryThread;
+    std::mutex mRecoveryMutex;
+    std::condition_variable mRecoveryCond;
+    bool mRecoveryRunning = false;
+    bool mRecoveryRequested = false;
+    bool mTaReady = true;
 };
 
 }  // namespace fingerprint

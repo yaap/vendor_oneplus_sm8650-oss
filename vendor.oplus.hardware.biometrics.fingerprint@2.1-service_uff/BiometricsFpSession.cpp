@@ -38,6 +38,13 @@ namespace {
 // Per-user directory the TA keeps the fingerprint data in. The framework keeps
 // one active session per sensor, so a session binds this once when created.
 constexpr char kUserDataPathFormat[] = "/data/vendor_de/%d/fpdata";
+// A transport failure briefly takes the TA offline while the controller
+// restarts it. Wait for that recovery rather than failing the operation setup.
+constexpr int kTaReadyTimeoutMs = 2000;
+// Reconciliation callbacks must not report a partial list just because the TA
+// is still recovering: the framework treats what they return as the real
+// enrollment set, so wait longer before falling back to an empty answer.
+constexpr int kTaReconcileTimeoutMs = 5000;
 
 // The display driver exposes the panel's fingerprint type in this node. Bit 4
 // selects the local-HBM UI_READY timing: local-HBM panels post UI_READY when
@@ -179,7 +186,11 @@ int BiometricsFpSession::init() {
     // single active session per sensor and replaces it on a user switch, so no
     // later command has to rebind.
     if (bindGroup() != 0) {
-        LOG(WARNING) << "BiometricsFpSession: cannot bind the database for user " << mUserId;
+        LOG(ERROR) << "BiometricsFpSession: cannot bind the database for user " << mUserId;
+        if (mContext->notify() != nullptr) {
+            mContext->notify()->setNotify(nullptr);
+        }
+        return -1;
     }
     return 0;
 }
@@ -278,7 +289,21 @@ int BiometricsFpSession::bindGroup() {
     }
     char path[48];
     snprintf(path, sizeof(path), kUserDataPathFormat, mUserId);
-    return mContext->core()->setActiveGroup(static_cast<uint32_t>(mUserId), path);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+            LOG(ERROR) << "BiometricsFpSession: TA not ready while binding group";
+            return -1;
+        }
+        const int ret = mContext->core()->setActiveGroup(static_cast<uint32_t>(mUserId), path);
+        // A transport failure means the command was discarded because the TA
+        // is restarting; wait for it and bind again. Any other failure leaves
+        // the session without its store, which is worse than failing it.
+        if (ret != kTaSendFailed && ret != kTaStaleCommand) {
+            return ret;
+        }
+    }
+    LOG(ERROR) << "BiometricsFpSession: group bind keeps hitting TA recovery";
+    return -1;
 }
 
 ndk::ScopedAStatus BiometricsFpSession::generateChallenge() {
@@ -305,6 +330,10 @@ ndk::ScopedAStatus BiometricsFpSession::enroll(const HardwareAuthToken& hat,
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
     IFingerprintCore* core = mContext->core();
+    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for enrollment";
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
     const auto setupStart = std::chrono::steady_clock::now();
     mContext->beginUireadyOperation(false, false);
     mContext->waitForWorkIdle();
@@ -312,9 +341,15 @@ ndk::ScopedAStatus BiometricsFpSession::enroll(const HardwareAuthToken& hat,
         mContext->common()->clearUireadyCancellation();
     }
     mContext->perf().clearSetup();
+    const int preEnrollRet = core->preEnroll();
+    const int enrollRet = preEnrollRet == 0
+            ? core->enroll(toTaAuthToken(hat), static_cast<uint32_t>(mUserId))
+            : preEnrollRet;
+    if (enrollRet != 0) {
+        LOG(ERROR) << "BiometricsFpSession: cannot start enrollment: " << enrollRet;
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
     mAcceptNotifications = true;
-    core->preEnroll();
-    core->enroll(toTaAuthToken(hat), static_cast<uint32_t>(mUserId));
     core->setWorkMode(WorkMode::Enroll);
     setTouchRouting(true);
     mContext->perf().recordSetup("enroll", elapsedUs(setupStart));
@@ -336,6 +371,10 @@ ndk::ScopedAStatus BiometricsFpSession::authenticateInternal(
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
     IFingerprintCore* core = mContext->core();
+    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for authentication";
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
     const auto setupStart = std::chrono::steady_clock::now();
     // Select the UI-ready mode before waiting for the previous worker, so this
     // operation's UI_READY is not dropped while the old AuthenticateFinish is
@@ -346,13 +385,23 @@ ndk::ScopedAStatus BiometricsFpSession::authenticateInternal(
         mContext->common()->clearUireadyCancellation();
     }
     mContext->perf().clearSetup();
+    const int authRet =
+            core->authenticate(static_cast<uint64_t>(operationId),
+                               static_cast<uint32_t>(mUserId));
+    if (authRet != 0) {
+        LOG(ERROR) << "BiometricsFpSession: cannot start authentication: " << authRet;
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
     mAcceptNotifications = true;
-    core->authenticate(static_cast<uint64_t>(operationId), static_cast<uint32_t>(mUserId));
     core->setWorkMode(WorkMode::Authenticate);
     // AOSP has already started authentication when the finger arrives. Give
     // the TA its start command now; the touch path sends it as a fallback if
     // this did not run.
-    core->prepareAuthenticate();
+    const int prepareRet = core->prepareAuthenticate();
+    if (prepareRet == kTaSendFailed || prepareRet == kTaStaleCommand) {
+        LOG(ERROR) << "BiometricsFpSession: TA failed while preparing authentication";
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
     setTouchRouting(true);
     mContext->perf().recordSetup("auth", elapsedUs(setupStart));
     if (out != nullptr) {
@@ -364,6 +413,10 @@ ndk::ScopedAStatus BiometricsFpSession::authenticateInternal(
 ndk::ScopedAStatus BiometricsFpSession::detectInteraction(
         std::shared_ptr<ICancellationSignal>* out) {
     if (mContext == nullptr || mContext->core() == nullptr) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for interaction detect";
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
     // No TA command here: the group was bound when the session was created and
@@ -389,14 +442,19 @@ ndk::ScopedAStatus BiometricsFpSession::enumerateEnrollments() {
     if (mContext == nullptr || mContext->core() == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
-    mContext->waitForWorkIdle();
     std::vector<uint32_t> fingerIds;
-    const int ret = mContext->core()->enumerate(&fingerIds);
-    if (ret != 0) {
-        // The framework does not catch service-specific errors from here; report
-        // an empty list and let its records reconcile on the next boot.
-        LOG(ERROR) << "BiometricsFpSession: enumeration failed: " << ret;
-        fingerIds.clear();
+    if (!mContext->waitForTaReady(kTaReconcileTimeoutMs)) {
+        // The framework does not catch service-specific errors from this
+        // callback path; report the empty list and let recovery finish. The
+        // next enumeration reconciles the real list.
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for enumeration";
+    } else {
+        mContext->waitForWorkIdle();
+        const int ret = mContext->core()->enumerate(&fingerIds);
+        if (ret != 0) {
+            LOG(ERROR) << "BiometricsFpSession: enumeration failed: " << ret;
+            fingerIds.clear();
+        }
     }
     if (mCallback != nullptr) {
         std::vector<int32_t> ids;
@@ -414,13 +472,25 @@ ndk::ScopedAStatus BiometricsFpSession::removeEnrollments(
     if (mContext == nullptr || mContext->core() == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
+    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+        // Never surface a TA/recovery failure as an exception here: the
+        // framework does not catch service-specific errors on this path and its
+        // system server would restart. The next removal/enumeration retries.
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for removal";
+        return ndk::ScopedAStatus::ok();
+    }
     mContext->waitForWorkIdle();
     mAcceptNotifications = true;
     for (int32_t id : enrollmentIds) {
-        // A failed removal must not surface as an exception: the framework does
-        // not catch service-specific errors here and its system server would
-        // restart. The core logs the TA's status.
-        mContext->core()->remove(static_cast<uint32_t>(mUserId), static_cast<uint32_t>(id));
+        // A failed removal must not surface as an exception while the TA itself
+        // is healthy: the framework does not catch service-specific errors here
+        // and its system server would restart. The core logs the TA's status.
+        const int ret = mContext->core()->remove(static_cast<uint32_t>(mUserId),
+                                                 static_cast<uint32_t>(id));
+        if (ret == kTaSendFailed || ret == kTaStaleCommand) {
+            LOG(ERROR) << "BiometricsFpSession: removal transport failed";
+            break;
+        }
     }
     return ndk::ScopedAStatus::ok();
 }
@@ -429,13 +499,20 @@ ndk::ScopedAStatus BiometricsFpSession::getAuthenticatorId() {
     if (mContext == nullptr || mContext->core() == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
-    mContext->waitForWorkIdle();
     uint64_t id = 0;
-    const int ret = mContext->core()->getAuthenticatorId(&id);
-    if (ret != 0) {
-        LOG(ERROR) << "BiometricsFpSession: authenticator id query failed: " << ret;
+    if (!mContext->waitForTaReady(kTaReconcileTimeoutMs)) {
+        // Keep this callback path exception-free for the same reason as
+        // removal/enumeration: a recovery failure must not restart the system
+        // server. The next query updates the id.
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for authenticator id";
     } else {
-        mAuthenticatorId = static_cast<int64_t>(id);
+        mContext->waitForWorkIdle();
+        const int ret = mContext->core()->getAuthenticatorId(&id);
+        if (ret != 0) {
+            LOG(ERROR) << "BiometricsFpSession: authenticator id query failed: " << ret;
+        } else {
+            mAuthenticatorId = static_cast<int64_t>(id);
+        }
     }
     if (mCallback != nullptr) {
         mCallback->onAuthenticatorIdRetrieved(static_cast<int64_t>(id));

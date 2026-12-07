@@ -9,6 +9,7 @@
 #include "FpTypes.h"
 #include "TaProtocol.h"
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -42,6 +43,22 @@ class FpCa {
     // Forwards the HMAC key from the keymaster TA to the fingerprint TA.
     virtual int sendHmacKeyToFpta() = 0;
 
+    // True after a QSEECom transport failure. Commands are rejected until the
+    // controller completes an in-process TA recovery.
+    bool transportFailed() const {
+        return mTransportFailed.load(std::memory_order_acquire);
+    }
+
+    // True when the calling thread is inside beginRecovery()/endRecovery().
+    // Recovery commands have to bypass the transport gate.
+    bool inRecoveryThread() const;
+
+    // Starts/stops an in-process TA restart. beginRecovery() and endRecovery()
+    // must be called on the same (recovery) thread. While recovery is active,
+    // all commands from other threads fail fast with kTaSendFailed.
+    void beginRecovery();
+    void endRecovery(bool success);
+
     // Size of the trailing TA log buffer. FingerprintConfig zeroes this unless
     // persist.vendor.fingerprint.talog enables full TA logging.
     void setExtraLength(uint32_t length) { mExtraLength = length; }
@@ -49,6 +66,11 @@ class FpCa {
     const std::string& name() const { return mName; }
 
   protected:
+    // True when the command running on this thread belongs to the current TA
+    // generation. A command queued before beginRecovery() must not be delivered
+    // to the restarted TA.
+    bool commandGenerationCurrent() const;
+
     virtual int doStartTa(TaName name) = 0;
     virtual int doCloseTa() = 0;
     virtual int doSendCommand(std::span<uint8_t> buffer) = 0;
@@ -56,6 +78,9 @@ class FpCa {
     std::string mName;
     bool mStarted = false;
     uint32_t mExtraLength = 0;
+    std::atomic<bool> mTaReady{true};
+    std::atomic<bool> mTransportFailed{false};
+    std::atomic<uint32_t> mGeneration{0};
 };
 
 // Creates the CA implementation selected by `name` ("qsee"). Returns nullptr

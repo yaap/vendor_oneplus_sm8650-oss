@@ -71,6 +71,10 @@ enum class TaResult : int32_t {
 
 // Status surfaced by the transport when a command could not be delivered.
 constexpr int32_t kTaSendFailed = 0x277e;
+// Internal status for a command that entered the transport before a TA restart
+// and reached the handle after it. It must be discarded, not retried against
+// the fresh TA.
+constexpr int32_t kTaStaleCommand = 0x277d;
 
 // TA config field selectors used by TaCmd::GetConfigField.
 enum class TaConfigField : uint32_t {

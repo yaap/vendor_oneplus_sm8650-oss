@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <mutex>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace android {
@@ -83,6 +84,11 @@ class IFingerprintCore {
     virtual int setWorkMode(WorkMode mode);
     WorkMode getWorkMode() const { return mWorkMode; }
 
+    // Last group successfully bound in the TA. The recovery path restores it
+    // after restarting the TA, because a fresh TA session starts with no group.
+    uint32_t groupId() const { return mGroupId.load(std::memory_order_relaxed); }
+    std::string groupPath() const;
+
     // High level UDFPS entry points invoked from the touch handler. Provided by
     // the sensor core (OpticalCore).
     virtual int enrollDown() = 0;
@@ -115,7 +121,9 @@ class IFingerprintCore {
     // touch thread, so it has to be atomic.
     std::atomic<WorkMode> mWorkMode{WorkMode::Idle};
     uint64_t mOperationId = 0;
-    uint32_t mGroupId = 0;
+    std::atomic<uint32_t> mGroupId{0};
+    mutable std::mutex mGroupMutex;
+    std::array<char, 0x80> mGroupPath = {};
     int32_t mTemperature = 1000;
     std::atomic<bool> mCancelled = false;
     std::mutex mMutex;
