@@ -158,8 +158,22 @@ std::string IFingerprintCore::groupPath() const {
     return std::string(mGroupPath.data());
 }
 
-int IFingerprintCore::preEnroll() {
+int IFingerprintCore::preEnroll(uint64_t* challenge) {
     auto request = makeRequest(TaCmd::PreEnroll, 0x80);
+    const int ret = sendTa(request);
+    if (ret != 0) {
+        return ret;
+    }
+    if (challenge != nullptr) {
+        // The TA answers the pre-enroll with the challenge it expects in the
+        // framework's enrollment auth token.
+        *challenge = readU64(request, 0x78);
+    }
+    return 0;
+}
+
+int IFingerprintCore::postEnroll() {
+    auto request = makeRequest(TaCmd::PostEnroll, 0x78);
     return sendTa(request);
 }
 

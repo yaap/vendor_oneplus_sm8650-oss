@@ -41,11 +41,12 @@ enum class TaCmd : uint32_t {
     SetActiveGroup = 0x7d2,     // 2002
     GetFeature = 0x7d3,         // 2003
     Capture = 0x7d4,            // 2004
-    PreEnroll = 0x7d5,          // 2005
+    PreEnroll = 0x7d5,          // 2005  enroll challenge at response +0x78
     Enroll = 0x7d6,             // 2006  opens the enroll session, carries the auth token
     EnrollTemperature = 0x7d7,  // 2007  temperature hint for the enroll capture
     EnrollImage = 0x7d8,        // 2008
     EnrollSaveTemplate = 0x7d9, // 2009
+    PostEnroll = 0x7da,         // 2010  clears the pre-enroll challenge
     GetAuthenticatorId = 0x7db, // 2011
     Authenticate = 0x7dc,       // 2012  opens the authenticate session
     AuthenticateStart = 0x7dd,  // 2013

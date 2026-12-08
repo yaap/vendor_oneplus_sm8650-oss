@@ -12,7 +12,6 @@
 #include "HalContext.h"
 #include "IFingerprintCore.h"
 #include "PerfTrace.h"
-#include "Utils.h"
 
 #include <aidl/android/hardware/biometrics/common/DisplayState.h>
 
@@ -241,14 +240,21 @@ void BiometricsFpSession::notify(const FingerprintMsg& message) {
         case FingerprintMsg::kTypeRemoved:
             mCallback->onEnrollmentsRemoved({static_cast<int32_t>(message.fid)});
             break;
-        case FingerprintMsg::kTypeAuthenticated:
+        case FingerprintMsg::kTypeAuthenticated: {
+            const HardwareAuthToken hat = fromTaAuthToken(message.token);
+            // Keystore matches this SID against the user-auth-bound key. A
+            // zero value means the stored template never got the Gatekeeper
+            // SID from the enrollment token, and the app's crypto operation
+            // will fail even though the fingerprint matched.
+            LOG(INFO) << "BiometricsFpSession: auth token userId=" << hat.userId
+                      << " authId=" << hat.authenticatorId;
             if (message.fid != 0) {
-                mCallback->onAuthenticationSucceeded(static_cast<int32_t>(message.fid),
-                                                      fromTaAuthToken(message.token));
+                mCallback->onAuthenticationSucceeded(static_cast<int32_t>(message.fid), hat);
             } else {
                 mCallback->onAuthenticationFailed();
             }
             break;
+        }
         case FingerprintMsg::kTypeInteractionDetected:
             mCallback->onInteractionDetected();
             break;
@@ -307,8 +313,27 @@ int BiometricsFpSession::bindGroup() {
 }
 
 ndk::ScopedAStatus BiometricsFpSession::generateChallenge() {
+    if (mContext == nullptr || mContext->core() == nullptr) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for challenge";
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+
+    // The framework puts this challenge into the Gatekeeper auth token that
+    // enroll() receives. The TA compares it with the challenge it generated
+    // here and stores the token's user id (the Gatekeeper SID) in the new
+    // template; a HAL-made value makes the enrollment token invalid.
+    uint64_t challenge = 0;
+    const int ret = mContext->core()->preEnroll(&challenge);
+    if (ret != 0) {
+        LOG(ERROR) << "BiometricsFpSession: cannot start the enroll challenge: " << ret;
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+
     std::lock_guard<std::mutex> lock(mMutex);
-    mChallenge = static_cast<int64_t>(Utils::getTimeUs());
+    mChallenge = static_cast<int64_t>(challenge);
     if (mCallback != nullptr) {
         mCallback->onChallengeGenerated(mChallenge);
     }
@@ -316,10 +341,28 @@ ndk::ScopedAStatus BiometricsFpSession::generateChallenge() {
 }
 
 ndk::ScopedAStatus BiometricsFpSession::revokeChallenge(int64_t challenge) {
+    bool revoked = false;
+    if (mContext != nullptr && mContext->core() != nullptr) {
+        if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+            LOG(ERROR) << "BiometricsFpSession: TA not ready to revoke the challenge";
+        } else {
+            // The framework revokes the challenge when the enrollment
+            // finishes. The vendor sends PostEnroll here, which releases the
+            // challenge and enrollment state in the TA.
+            const int ret = mContext->core()->postEnroll();
+            if (ret != 0) {
+                LOG(WARNING) << "BiometricsFpSession: cannot revoke the enroll challenge: "
+                             << ret;
+            } else {
+                revoked = true;
+            }
+        }
+    }
     std::lock_guard<std::mutex> lock(mMutex);
     mChallenge = 0;
     if (mCallback != nullptr) {
-        mCallback->onChallengeRevoked(challenge);
+        // The vendor clears the reported challenge when PostEnroll fails.
+        mCallback->onChallengeRevoked(revoked ? challenge : 0);
     }
     return ndk::ScopedAStatus::ok();
 }
@@ -341,10 +384,13 @@ ndk::ScopedAStatus BiometricsFpSession::enroll(const HardwareAuthToken& hat,
         mContext->common()->clearUireadyCancellation();
     }
     mContext->perf().clearSetup();
-    const int preEnrollRet = core->preEnroll();
-    const int enrollRet = preEnrollRet == 0
-            ? core->enroll(toTaAuthToken(hat), static_cast<uint32_t>(mUserId))
-            : preEnrollRet;
+    // The challenge was generated and returned to the framework by
+    // generateChallenge(); do not call PreEnroll again here or the TA will
+    // compare the auth token against a different challenge.
+    LOG(INFO) << "BiometricsFpSession: enroll token userId=" << hat.userId
+              << " challenge=" << hat.challenge;
+    const int enrollRet =
+            core->enroll(toTaAuthToken(hat), static_cast<uint32_t>(mUserId));
     if (enrollRet != 0) {
         LOG(ERROR) << "BiometricsFpSession: cannot start enrollment: " << enrollRet;
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);

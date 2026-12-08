@@ -30,6 +30,14 @@ inline int32_t readI32(std::span<const uint8_t> buffer, size_t offset) {
     return static_cast<int32_t>(readU32(buffer, offset));
 }
 
+inline uint64_t readU64(std::span<const uint8_t> buffer, size_t offset) {
+    uint64_t value = 0;
+    if (offset + sizeof(value) <= buffer.size()) {
+        memcpy(&value, buffer.data() + offset, sizeof(value));
+    }
+    return value;
+}
+
 inline void writeU32(std::span<uint8_t> buffer, size_t offset, uint32_t value) {
     if (offset + sizeof(value) <= buffer.size()) {
         memcpy(buffer.data() + offset, &value, sizeof(value));

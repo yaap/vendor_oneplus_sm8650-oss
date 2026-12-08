@@ -100,6 +100,7 @@ fields the HAL reads:
 | `EnrollTemperature` | 2007 | 0x90 | `+0x44` temperature | – |
 | `EnrollImage` | 2008 | 0xb0 | – | `+0x54` acquired, `+0x84` fid, `+0x8c` remaining |
 | `EnrollSaveTemplate` | 2009 | 0x80 | – | – |
+| `PostEnroll` | 2010 | 0x78 | – | – |
 | `GetAuthenticatorId` | 2011 | 0x80 | – | `+0x78` id (u64) |
 | `Authenticate` | 2012 | 0x88 | `+0x30` gid, `+0x38` operation id | – |
 | `AuthenticateStart` | 2013 | 0xa0 | `+0x44` flag, `+0x48` temperature, `+0x58` brightness | – |
@@ -339,6 +340,18 @@ start carries the panel's maximum brightness, read from
 `/sys/kernel/oplus_display/max_brightness` the way the vendor's factory-test
 state is.
 
+The AIDL `generateChallenge()` callback is the front half of enrollment: it
+sends `PreEnroll` (2005) and returns the challenge the TA generated at `+0x78`.
+The framework puts that challenge into the Gatekeeper auth token it passes to
+`Enroll`; the token's `user_id` is the Gatekeeper secure user id, and the TA
+stores it with the template and copies it into every later authentication
+token. The HAL must not invent the challenge: a mismatch makes the enrollment
+token untrusted and leaves the template's user id zero, after which Keystore
+cannot authorize a user-auth-bound key even though the fingerprint itself
+matches. The matching `revokeChallenge()` sends `PostEnroll` (2010) to clear
+the challenge. Templates enrolled while this flow was wrong keep the zero user
+id and have to be enrolled again.
+
 A completed enrollment saves the template (`EnrollSaveTemplate`, 2009), then
 refreshes the enrollment list. AIDL has no HIDL `postEnroll()` callback, so the
 HAL sends the equivalent `EnrollFinish` (2102) itself before the final
@@ -375,7 +388,10 @@ A successful compare returns the packed `hw_auth_token_t` at `+0x88`. The
 session converts it to the AIDL token (a fingerprint token is host ordered,
 other types are byte swapped) and hands it to the framework before the HAL
 sends `AuthenticateFinish`, which Keystore needs for strong, key-bound app
-authentication. `invalidateAuthenticatorId`
+authentication. The token's `user_id` is the Gatekeeper secure user id copied
+from the enrollment token; Keystore matches it against the key's SID, so a
+zero value makes a user-auth-bound key fail even though the fingerprint
+matched. `invalidateAuthenticatorId`
 reports the last id read by `GetAuthenticatorId`, as the vendor does, instead
 of zero, so the framework's authenticator-id map stays in sync.
 
