@@ -61,7 +61,7 @@ class FpCa {
 
     // Size of the trailing TA log buffer. FingerprintConfig zeroes this unless
     // persist.vendor.fingerprint.talog enables full TA logging.
-    void setExtraLength(uint32_t length) { mExtraLength = length; }
+    void setExtraLength(uint32_t length) { mExtraLength.store(length, std::memory_order_relaxed); }
 
     const std::string& name() const { return mName; }
 
@@ -76,8 +76,9 @@ class FpCa {
     virtual int doSendCommand(std::span<uint8_t> buffer) = 0;
 
     std::string mName;
-    bool mStarted = false;
-    uint32_t mExtraLength = 0;
+    // Written by the init/recovery thread, read by command threads.
+    std::atomic<bool> mStarted{false};
+    std::atomic<uint32_t> mExtraLength{0};
     std::atomic<bool> mTaReady{true};
     std::atomic<bool> mTransportFailed{false};
     std::atomic<uint32_t> mGeneration{0};

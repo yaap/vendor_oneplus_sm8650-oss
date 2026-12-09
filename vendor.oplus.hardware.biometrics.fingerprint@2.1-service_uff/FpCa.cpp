@@ -114,7 +114,7 @@ int FpCa::startTa(TaName name) {
 }
 
 int FpCa::closeTa() {
-    if (!mStarted) {
+    if (!mStarted.load(std::memory_order_relaxed)) {
         return 0;
     }
     const int ret = doCloseTa();
@@ -136,7 +136,7 @@ int FpCa::sendCommand(std::span<uint8_t> buffer) {
          mTransportFailed.load(std::memory_order_acquire))) {
         return kTaSendFailed;
     }
-    if (!mStarted) {
+    if (!mStarted.load(std::memory_order_relaxed)) {
         LOG(ERROR) << "FpCa: TA not loaded";
         return 0x2784;
     }
@@ -145,9 +145,10 @@ int FpCa::sendCommand(std::span<uint8_t> buffer) {
     const uint64_t timestamp = timestampMsSinceMidnight();
 
     const uint32_t length = static_cast<uint32_t>(buffer.size());
+    const uint32_t extraLength = mExtraLength.load(std::memory_order_relaxed);
     memcpy(buffer.data() + 0x10, &timestamp, sizeof(timestamp));
     memcpy(buffer.data() + 0x18, &length, sizeof(length));
-    memcpy(buffer.data() + 0x1c, &mExtraLength, sizeof(mExtraLength));
+    memcpy(buffer.data() + 0x1c, &extraLength, sizeof(extraLength));
 
     return doSendCommand(buffer);
 }

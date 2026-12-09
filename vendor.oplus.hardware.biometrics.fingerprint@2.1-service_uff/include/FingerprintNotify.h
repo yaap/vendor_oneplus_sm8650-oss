@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <utility>
 
 namespace android {
@@ -49,7 +50,10 @@ class FingerprintNotify {
 
     FingerprintNotify() = default;
 
-    void setNotify(Callback callback) { mCallback = std::move(callback); }
+    void setNotify(Callback callback) {
+        std::lock_guard<std::mutex> lock(mCallbackMutex);
+        mCallback = std::move(callback);
+    }
 
     void notifyEnrollResult(uint32_t fid, uint32_t gid, int32_t remaining);
     void notifyAuthResult(uint32_t fid, uint32_t gid,
@@ -71,6 +75,9 @@ class FingerprintNotify {
     void notifyAcquiredInfo(int32_t info);
     void emit(const FingerprintMsg& message);
 
+    // Assigned on binder threads, invoked on the touch worker. emit() copies
+    // it out under the lock and invokes the copy without holding it.
+    std::mutex mCallbackMutex;
     Callback mCallback;
 };
 

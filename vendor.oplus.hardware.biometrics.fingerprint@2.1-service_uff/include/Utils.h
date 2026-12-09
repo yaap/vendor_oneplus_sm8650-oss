@@ -24,9 +24,6 @@ class Utils {
     static bool isFtmMode();
     static bool isMetaMode();
     static bool isFileExist(const std::string& path);
-
-    // Monotonic time in microseconds.
-    static uint64_t getTimeUs();
 };
 
 }  // namespace fingerprint

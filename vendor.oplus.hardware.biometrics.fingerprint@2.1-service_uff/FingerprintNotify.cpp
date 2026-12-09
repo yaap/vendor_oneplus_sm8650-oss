@@ -10,8 +10,13 @@ namespace android {
 namespace fingerprint {
 
 void FingerprintNotify::emit(const FingerprintMsg& message) {
-    if (mCallback) {
-        mCallback(message);
+    Callback callback;
+    {
+        std::lock_guard<std::mutex> lock(mCallbackMutex);
+        callback = mCallback;
+    }
+    if (callback) {
+        callback(message);
     }
 }
 

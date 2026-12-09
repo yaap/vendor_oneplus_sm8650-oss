@@ -85,7 +85,6 @@ class IFingerprintCore {
     // On success, `token` receives the packed hw_auth_token_t the TA returns.
     int authenticateCompare(uint32_t authType, int32_t* fingerId, int32_t* result,
                             std::array<uint8_t, kHwAuthTokenSize>* token = nullptr);
-    int authenticateStudy(uint32_t fingerId);
     int authenticateFinish();
     int enumerate(std::vector<uint32_t>* fingerIds);
     int remove(uint32_t groupId, uint32_t fingerId);
@@ -134,7 +133,6 @@ class IFingerprintCore {
     // Set by the session (operation start, cancel, close) and read by the
     // touch thread, so it has to be atomic.
     std::atomic<WorkMode> mWorkMode{WorkMode::Idle};
-    uint64_t mOperationId = 0;
     std::atomic<uint32_t> mGroupId{0};
     mutable std::mutex mGroupMutex;
     std::array<char, 0x80> mGroupPath = {};

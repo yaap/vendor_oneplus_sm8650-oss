@@ -96,6 +96,13 @@ class BiometricsFpSession
     // user's session, so this runs when the session is created; the framework
     // serializes sessions, as the vendor's createSession does.
     int bindGroup();
+    static ndk::ScopedAStatus illegalState();
+    // Shared enroll/authenticate/detect setup: wait for TA readiness, arm
+    // the UI-ready mode (when armUiready), wait for the previous worker,
+    // clear its UI-ready cancellation and the perf setup records. Callers
+    // have already null-checked mContext/core. Returns false when the TA is
+    // not ready in time; the caller logs its own message and fails.
+    bool prepareOperation(bool armUiready, bool allowReuse, bool displayOn);
 
     HalContext* mContext = nullptr;
     int32_t mSensorId = 0;
@@ -103,7 +110,10 @@ class BiometricsFpSession
     std::shared_ptr<ISessionCallback> mCallback;
     std::mutex mMutex;
     int64_t mChallenge = 0;
-    int64_t mAuthenticatorId = 0;
+    // Written by getAuthenticatorId(), read by invalidateAuthenticatorId(),
+    // on binder threads that the scheduler does not serialize against each
+    // other.
+    std::atomic<int64_t> mAuthenticatorId{0};
     bool mClosed = false;
     bool mIgnoreDisplayTouches = false;
     // Cleared when the framework cancels an operation. The worker may still be

@@ -58,7 +58,7 @@ int HalContext::selectAndStartTa() {
     size_t startIndex = 0;
     if (mTaSelected) {
         for (size_t i = 0; i < kCandidateCount; ++i) {
-            if (kCandidates[i] == mTaName) {
+            if (kCandidates[i] == mTaName.load(std::memory_order_relaxed)) {
                 startIndex = i;
                 break;
             }
@@ -318,7 +318,8 @@ void HalContext::recoveryThreadLoop() {
             mTaReady = true;
         }
         mRecoveryCond.notify_all();
-        LOG(INFO) << "HalContext: TA recovery complete (TA=" << taNameToString(mTaName) << ")";
+        LOG(INFO) << "HalContext: TA recovery complete (TA="
+                  << taNameToString(mTaName.load(std::memory_order_relaxed)) << ")";
     }
 }
 
@@ -468,7 +469,8 @@ int HalContext::init() {
     startRecoveryThread();
 
     mInitialized = true;
-    LOG(INFO) << "HalContext: initialised (TA=" << taNameToString(mTaName) << ")";
+    LOG(INFO) << "HalContext: initialised (TA="
+              << taNameToString(mTaName.load(std::memory_order_relaxed)) << ")";
     return 0;
 }
 

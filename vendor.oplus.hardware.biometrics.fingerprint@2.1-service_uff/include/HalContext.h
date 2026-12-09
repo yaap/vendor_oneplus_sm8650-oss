@@ -77,7 +77,7 @@ class HalContext {
     IFingerprintCore* core() const { return mCore.get(); }
     PerfTrace& perf() { return mPerf; }
 
-    TaName selectedTa() const { return mTaName; }
+    TaName selectedTa() const { return mTaName.load(std::memory_order_relaxed); }
     bool isInitialized() const { return mInitialized; }
 
   private:
@@ -113,7 +113,8 @@ class HalContext {
     std::atomic<bool> mUireadyReuseAllowed{false};
     std::atomic<bool> mReuseUiready{false};
 
-    TaName mTaName = TaName::UffGx;
+    // Written by the init/recovery thread, read by dump() on binder threads.
+    std::atomic<TaName> mTaName{TaName::UffGx};
     // True once a TA variant loaded successfully; recovery then tries that
     // variant first instead of re-probing the ones before it.
     bool mTaSelected = false;

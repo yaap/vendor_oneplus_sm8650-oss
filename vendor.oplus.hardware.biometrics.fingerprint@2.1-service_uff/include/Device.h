@@ -65,7 +65,7 @@ class Device {
     void runNetlinkLoop();
     // Blocks on read() while the driver queues events internally instead.
     void runInterruptLoop();
-    // Logs one event and hands it to the callback.
+    // Hands one event to the callback.
     void dispatchEvent(const driver::FingerprintMessage& message);
 
     int mFd = -1;

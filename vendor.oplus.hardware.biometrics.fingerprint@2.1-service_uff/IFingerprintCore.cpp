@@ -399,12 +399,6 @@ int IFingerprintCore::authenticateCompare(uint32_t authType, int32_t* fingerId, 
     return ret;
 }
 
-int IFingerprintCore::authenticateStudy(uint32_t fingerId) {
-    auto request = makeRequest(TaCmd::AuthStudy, 0x80);
-    writeU32(request, 0x50, fingerId);
-    return sendTa(request);
-}
-
 int IFingerprintCore::authenticateFinish() {
     auto request = makeRequest(TaCmd::AuthFinish, 0x78);
     return sendTa(request);

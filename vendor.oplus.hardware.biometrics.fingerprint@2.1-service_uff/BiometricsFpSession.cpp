@@ -289,6 +289,25 @@ void BiometricsFpSession::setTouchRouting(bool enable) {
     }
 }
 
+ndk::ScopedAStatus BiometricsFpSession::illegalState() {
+    return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+}
+
+bool BiometricsFpSession::prepareOperation(bool armUiready, bool allowReuse, bool displayOn) {
+    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
+        return false;
+    }
+    if (armUiready) {
+        mContext->beginUireadyOperation(allowReuse, displayOn);
+    }
+    mContext->waitForWorkIdle();
+    if (mContext->common() != nullptr) {
+        mContext->common()->clearUireadyCancellation();
+    }
+    mContext->perf().clearSetup();
+    return true;
+}
+
 int BiometricsFpSession::bindGroup() {
     if (mContext == nullptr || mContext->core() == nullptr) {
         return -1;
@@ -314,11 +333,11 @@ int BiometricsFpSession::bindGroup() {
 
 ndk::ScopedAStatus BiometricsFpSession::generateChallenge() {
     if (mContext == nullptr || mContext->core() == nullptr) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
         LOG(ERROR) << "BiometricsFpSession: TA not ready for challenge";
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
 
     // The framework puts this challenge into the Gatekeeper auth token that
@@ -329,7 +348,7 @@ ndk::ScopedAStatus BiometricsFpSession::generateChallenge() {
     const int ret = mContext->core()->preEnroll(&challenge);
     if (ret != 0) {
         LOG(ERROR) << "BiometricsFpSession: cannot start the enroll challenge: " << ret;
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
 
     std::lock_guard<std::mutex> lock(mMutex);
@@ -370,20 +389,14 @@ ndk::ScopedAStatus BiometricsFpSession::revokeChallenge(int64_t challenge) {
 ndk::ScopedAStatus BiometricsFpSession::enroll(const HardwareAuthToken& hat,
                                                std::shared_ptr<ICancellationSignal>* out) {
     if (mContext == nullptr || mContext->core() == nullptr) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     IFingerprintCore* core = mContext->core();
-    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
-        LOG(ERROR) << "BiometricsFpSession: TA not ready for enrollment";
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
-    }
     const auto setupStart = std::chrono::steady_clock::now();
-    mContext->beginUireadyOperation(false, false);
-    mContext->waitForWorkIdle();
-    if (mContext->common() != nullptr) {
-        mContext->common()->clearUireadyCancellation();
+    if (!prepareOperation(true, false, false)) {
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for enrollment";
+        return illegalState();
     }
-    mContext->perf().clearSetup();
     // The challenge was generated and returned to the framework by
     // generateChallenge(); do not call PreEnroll again here or the TA will
     // compare the auth token against a different challenge.
@@ -393,7 +406,7 @@ ndk::ScopedAStatus BiometricsFpSession::enroll(const HardwareAuthToken& hat,
             core->enroll(toTaAuthToken(hat), static_cast<uint32_t>(mUserId));
     if (enrollRet != 0) {
         LOG(ERROR) << "BiometricsFpSession: cannot start enrollment: " << enrollRet;
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     mAcceptNotifications = true;
     core->setWorkMode(WorkMode::Enroll);
@@ -414,29 +427,23 @@ ndk::ScopedAStatus BiometricsFpSession::authenticateInternal(
         int64_t operationId, bool reuseUiready,
         std::shared_ptr<ICancellationSignal>* out) {
     if (mContext == nullptr || mContext->core() == nullptr) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     IFingerprintCore* core = mContext->core();
-    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
-        LOG(ERROR) << "BiometricsFpSession: TA not ready for authentication";
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
-    }
-    const auto setupStart = std::chrono::steady_clock::now();
     // Select the UI-ready mode before waiting for the previous worker, so this
     // operation's UI_READY is not dropped while the old AuthenticateFinish is
-    // still unwinding.
-    mContext->beginUireadyOperation(true, reuseUiready);
-    mContext->waitForWorkIdle();
-    if (mContext->common() != nullptr) {
-        mContext->common()->clearUireadyCancellation();
+    // still unwinding (prepareOperation arms it before waitForWorkIdle).
+    const auto setupStart = std::chrono::steady_clock::now();
+    if (!prepareOperation(true, true, reuseUiready)) {
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for authentication";
+        return illegalState();
     }
-    mContext->perf().clearSetup();
     const int authRet =
             core->authenticate(static_cast<uint64_t>(operationId),
                                static_cast<uint32_t>(mUserId));
     if (authRet != 0) {
         LOG(ERROR) << "BiometricsFpSession: cannot start authentication: " << authRet;
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     // AOSP has already started authentication when the finger arrives. Give
     // the TA its start command now, before accepting results or arming the
@@ -449,7 +456,7 @@ ndk::ScopedAStatus BiometricsFpSession::authenticateInternal(
         LOG(ERROR) << "BiometricsFpSession: TA failed while preparing authentication";
         mAcceptNotifications = false;
         core->setWorkMode(WorkMode::Idle);
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     mAcceptNotifications = true;
     core->setWorkMode(WorkMode::Authenticate);
@@ -464,21 +471,15 @@ ndk::ScopedAStatus BiometricsFpSession::authenticateInternal(
 ndk::ScopedAStatus BiometricsFpSession::detectInteraction(
         std::shared_ptr<ICancellationSignal>* out) {
     if (mContext == nullptr || mContext->core() == nullptr) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
-    }
-    if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
-        LOG(ERROR) << "BiometricsFpSession: TA not ready for interaction detect";
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     // No TA command here: the group was bound when the session was created and
     // The detect path arms the work mode, UI-ready, and touch routing.
     const auto setupStart = std::chrono::steady_clock::now();
-    mContext->beginUireadyOperation(false, false);
-    mContext->waitForWorkIdle();
-    if (mContext->common() != nullptr) {
-        mContext->common()->clearUireadyCancellation();
+    if (!prepareOperation(true, false, false)) {
+        LOG(ERROR) << "BiometricsFpSession: TA not ready for interaction detect";
+        return illegalState();
     }
-    mContext->perf().clearSetup();
     mAcceptNotifications = true;
     mContext->core()->setWorkMode(WorkMode::Detect);
     setTouchRouting(true);
@@ -491,7 +492,7 @@ ndk::ScopedAStatus BiometricsFpSession::detectInteraction(
 
 ndk::ScopedAStatus BiometricsFpSession::enumerateEnrollments() {
     if (mContext == nullptr || mContext->core() == nullptr) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     std::vector<uint32_t> fingerIds;
     if (!mContext->waitForTaReady(kTaReconcileTimeoutMs)) {
@@ -521,7 +522,7 @@ ndk::ScopedAStatus BiometricsFpSession::enumerateEnrollments() {
 ndk::ScopedAStatus BiometricsFpSession::removeEnrollments(
         const std::vector<int32_t>& enrollmentIds) {
     if (mContext == nullptr || mContext->core() == nullptr) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     if (!mContext->waitForTaReady(kTaReadyTimeoutMs)) {
         // Never surface a TA/recovery failure as an exception here: the
@@ -548,7 +549,7 @@ ndk::ScopedAStatus BiometricsFpSession::removeEnrollments(
 
 ndk::ScopedAStatus BiometricsFpSession::getAuthenticatorId() {
     if (mContext == nullptr || mContext->core() == nullptr) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        return illegalState();
     }
     uint64_t id = 0;
     if (!mContext->waitForTaReady(kTaReconcileTimeoutMs)) {
@@ -562,7 +563,7 @@ ndk::ScopedAStatus BiometricsFpSession::getAuthenticatorId() {
         if (ret != 0) {
             LOG(ERROR) << "BiometricsFpSession: authenticator id query failed: " << ret;
         } else {
-            mAuthenticatorId = static_cast<int64_t>(id);
+            mAuthenticatorId.store(static_cast<int64_t>(id), std::memory_order_relaxed);
         }
     }
     if (mCallback != nullptr) {
@@ -575,7 +576,7 @@ ndk::ScopedAStatus BiometricsFpSession::invalidateAuthenticatorId() {
     if (mCallback != nullptr) {
         // The vendor reports the current id back; the framework records it for
         // Keystore, so a hardcoded zero would desynchronize its map.
-        mCallback->onAuthenticatorIdInvalidated(mAuthenticatorId);
+        mCallback->onAuthenticatorIdInvalidated(mAuthenticatorId.load(std::memory_order_relaxed));
     }
     return ndk::ScopedAStatus::ok();
 }

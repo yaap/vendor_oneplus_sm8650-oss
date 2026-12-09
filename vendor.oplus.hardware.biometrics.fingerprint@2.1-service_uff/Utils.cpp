@@ -8,7 +8,6 @@
 
 #include <android-base/properties.h>
 
-#include <ctime>
 #include <string_view>
 #include <unistd.h>
 #include <utility>
@@ -58,13 +57,6 @@ bool Utils::isMetaMode() {
 
 bool Utils::isFileExist(const std::string& path) {
     return ::access(path.c_str(), F_OK) == 0;
-}
-
-uint64_t Utils::getTimeUs() {
-    struct timespec ts {};
-    ::clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL +
-           static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
 }
 
 }  // namespace fingerprint

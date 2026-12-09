@@ -11,6 +11,10 @@
 namespace android {
 namespace fingerprint {
 
+FingerprintCommon::~FingerprintCommon() {
+    cancelUireadyWait();
+}
+
 int FingerprintCommon::waitUiready(int timeoutMs, int64_t* postedAgeUs) {
     std::unique_lock<std::mutex> lock(mMutex);
     if (postedAgeUs != nullptr) {
@@ -76,6 +80,41 @@ void FingerprintCommon::cancelUiready() {
         mUireadyCancelled = true;
     }
     mCond.notify_all();
+}
+
+void* FingerprintCommon::waitThreadEntry(void* arg) {
+    auto* self = static_cast<FingerprintCommon*>(arg);
+    self->mWaitResult = self->waitUiready(self->mWaitTimeoutMs);
+    return nullptr;
+}
+
+void FingerprintCommon::beginUireadyWaitAsync(int timeoutMs) {
+    if (mWaitRunning) {
+        joinUireadyWait();
+    }
+    mWaitResult = -1;
+    mWaitTimeoutMs = timeoutMs;
+    // Exceptions are disabled in this module, so std::thread creation
+    // failure cannot be caught; pthread_create reports it as a return
+    // code and the caller falls back to a sequential wait.
+    const int rc = pthread_create(&mWaitThread, nullptr, &FingerprintCommon::waitThreadEntry, this);
+    mWaitRunning = (rc == 0);
+}
+
+int FingerprintCommon::joinUireadyWait() {
+    if (mWaitRunning) {
+        (void)pthread_join(mWaitThread, nullptr);
+    }
+    mWaitRunning = false;
+    return mWaitResult;
+}
+
+void FingerprintCommon::cancelUireadyWait() {
+    if (!mWaitRunning) {
+        return;
+    }
+    cancelUiready();
+    joinUireadyWait();
 }
 
 }  // namespace fingerprint
