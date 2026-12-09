@@ -257,7 +257,8 @@ void Device::eventThreadLoop(int32_t transport) {
 }
 
 void Device::runNetlinkLoop() {
-    const int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, driver::kNetlinkProtocol);
+    const int fd =
+            socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, driver::kNetlinkProtocol);
     if (fd < 0) {
         LOG(WARNING) << "Device: event socket failed: " << strerror(errno);
         return;
@@ -323,21 +324,38 @@ void Device::runNetlinkLoop() {
             continue;
         }
 
-        NetlinkMessage received = {};
-        const ssize_t length = recv(fd, &received, sizeof(received), 0);
-        if (length < 0) {
-            if (errno == EINTR) {
+        // Drain every queued datagram before polling again: touch-down,
+        // UI-ready and touch-up can arrive back to back, and re-entering
+        // poll() between them only adds wakeup latency. The socket is
+        // non-blocking, so drain ends at EAGAIN and poll() blocks again.
+        bool fatal = false;
+        for (;;) {
+            NetlinkMessage received = {};
+            const ssize_t length = recv(fd, &received, sizeof(received), 0);
+            if (length < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN) {
+                    break;
+                }
+                if (mRunning) {
+                    LOG(WARNING) << "Device: event read failed: " << strerror(errno);
+                }
+                fatal = true;
+                break;
+            }
+            if (length < static_cast<ssize_t>(sizeof(received))) {
                 continue;
             }
-            if (mRunning) {
-                LOG(WARNING) << "Device: event read failed: " << strerror(errno);
+            dispatchEvent(received.message);
+            if (!mRunning) {
+                break;
             }
+        }
+        if (fatal) {
             break;
         }
-        if (length < static_cast<ssize_t>(sizeof(received))) {
-            continue;
-        }
-        dispatchEvent(received.message);
     }
 
     ::close(fd);
@@ -364,7 +382,8 @@ void Device::runInterruptLoop() {
 }
 
 void Device::dispatchEvent(const driver::FingerprintMessage& message) {
-    LOG(VERBOSE) << "Device: event module " << message.module << " code " << message.event;
+    // No per-event logging here: this runs on the reader thread for every
+    // kernel event in the middle of a capture sequence.
     if (mCallback) {
         mCallback(message);
     }

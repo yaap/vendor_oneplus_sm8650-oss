@@ -21,6 +21,28 @@ namespace {
 // bypass the transport gate while every other thread is rejected.
 thread_local bool t_recoveryThread = false;
 thread_local uint32_t t_commandGeneration = 0;
+
+// Per-thread cache for the header timestamp. The value is milliseconds since
+// local midnight, so the hour/min/sec part only changes once per second;
+// localtime_r per command is needless work in a capture sequence.
+struct TimestampCache {
+    time_t second = -1;
+    uint64_t msAtSecondStart = 0;
+};
+thread_local TimestampCache t_timestampCache;
+
+uint64_t timestampMsSinceMidnight() {
+    struct timeval tv = {};
+    gettimeofday(&tv, nullptr);
+    if (t_timestampCache.second != tv.tv_sec) {
+        struct tm tm = {};
+        localtime_r(&tv.tv_sec, &tm);
+        t_timestampCache.msAtSecondStart =
+                static_cast<uint64_t>(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) * 1000ULL;
+        t_timestampCache.second = tv.tv_sec;
+    }
+    return t_timestampCache.msAtSecondStart + static_cast<uint64_t>(tv.tv_usec / 1000);
+}
 }  // namespace
 
 std::string_view taNameToString(TaName name) {
@@ -120,13 +142,7 @@ int FpCa::sendCommand(std::span<uint8_t> buffer) {
     }
 
     // Fill the header fields owned by the transport layer.
-    struct timeval tv = {};
-    gettimeofday(&tv, nullptr);
-    struct tm tm = {};
-    localtime_r(&tv.tv_sec, &tm);
-    const uint64_t timestamp =
-            (static_cast<uint64_t>(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) * 1000ULL) +
-            static_cast<uint64_t>(tv.tv_usec / 1000);
+    const uint64_t timestamp = timestampMsSinceMidnight();
 
     const uint32_t length = static_cast<uint32_t>(buffer.size());
     memcpy(buffer.data() + 0x10, &timestamp, sizeof(timestamp));

@@ -136,6 +136,11 @@ int QseeCa::doStartTa(TaName name) {
     for (const char* path : kTaFirmwarePaths) {
         mHandle = nullptr;
         if (QSEECom_start_app(&mHandle, path, appName.c_str(), kSharedHeaderSize) == 0) {
+            // Preallocate the payload buffer for the largest normal command
+            // so the first capture never pays an alloc/mmap mid-operation.
+            // Failure is not fatal: managePayloadBuffer() retries on the
+            // first command that needs the buffer, exactly as before.
+            (void)managePayloadBuffer(alignPage(kMaxTaCommandSize));
             return 0;
         }
     }

@@ -52,8 +52,10 @@ class PerfTrace {
   private:
     using Clock = std::chrono::steady_clock;
 
+    // Stage/setup names are always string literals at the call sites, so
+    // storing the pointer avoids a string allocation per recorded stage.
     struct Stage {
-        std::string name;
+        const char* name = "";
         uint64_t durationUs = 0;
     };
 
@@ -84,7 +86,7 @@ class PerfTrace {
     uint64_t mDroppedAtBegin = 0;
     std::vector<Stage> mStages;
     std::vector<TaRecord> mTa;
-    std::vector<std::pair<std::string, uint64_t>> mSetup;
+    std::vector<std::pair<const char*, uint64_t>> mSetup;
 };
 
 }  // namespace fingerprint

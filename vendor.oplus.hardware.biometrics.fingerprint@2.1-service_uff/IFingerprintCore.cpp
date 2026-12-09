@@ -66,14 +66,20 @@ int IFingerprintCore::sendTa(std::span<uint8_t> buffer) {
     if (mContext == nullptr || mContext->ca() == nullptr) {
         return -1;
     }
-    const auto start = std::chrono::steady_clock::now();
     FpCa* const ca = mContext->ca();
+    // Only pay for timing when a perf trace is actually recording; with the
+    // property off the round trip carries no clock reads at all.
+    const bool traceTa = mContext->perf().active();
+    const auto start = traceTa ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
     const int ret = ca->sendCommand(buffer);
-    const uint64_t durationUs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - start)
-                    .count());
-    mContext->perf().recordTa(readU32(buffer, 0x04), durationUs);
+    if (traceTa) {
+        const uint64_t durationUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count());
+        mContext->perf().recordTa(readU32(buffer, 0x04), durationUs);
+    }
     if (ret == kTaSendFailed && !ca->inRecoveryThread()) {
         mContext->requestTaRecovery();
     }
@@ -241,13 +247,14 @@ int IFingerprintCore::getFeature(WorkMode mode, uint32_t arg, int32_t* result) {
 }
 
 int IFingerprintCore::captureImg(WorkMode mode, uint32_t retryIndex, CaptureResult* result) {
-    // makeRequest() returns a thread-local scratch buffer. The touch-up retry
-    // below calls makeRequest() again for TouchUpStatus, so keep the capture
-    // command in a local buffer; otherwise the retry would send a TouchUpStatus
-    // header with a Capture payload and can take the TA down.
-    auto scratch = makeRequest(TaCmd::Capture, 0xb8);
+    // Build the capture in a local buffer, not makeRequest()'s thread-local
+    // scratch: the touch-up retry below calls makeRequest() again for
+    // TouchUpStatus, so keeping the Capture request in the scratch would
+    // send a TouchUpStatus header with a Capture payload and can take the
+    // TA down.
     std::array<uint8_t, 0xb8> capture = {};
-    std::copy(scratch.begin(), scratch.end(), capture.begin());
+    writeU32(capture, 0x00, kModuleFingerprint);
+    writeU32(capture, 0x04, static_cast<uint32_t>(TaCmd::Capture));
     auto request = std::span<uint8_t>(capture.data(), capture.size());
     writeU32(request, 0x30, retryIndex);
     writeU32(request, 0x34, static_cast<uint32_t>(mode));

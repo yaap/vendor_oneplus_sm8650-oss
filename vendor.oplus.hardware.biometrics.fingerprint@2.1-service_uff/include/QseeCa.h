@@ -32,7 +32,9 @@ class QseeCa : public FpCa {
   private:
     // Grows the cached payload buffer when a command needs more room. Kept
     // between commands because allocating one per round trip means an
-    // allocation, an mmap and their teardown every time.
+    // allocation, an mmap and their teardown every time. Preallocated to
+    // the largest normal command at TA start; calibration and TA-log
+    // commands can still grow it. Callers must hold mMutex.
     int managePayloadBuffer(uint32_t size);
     void freePayloadBuffer();
 

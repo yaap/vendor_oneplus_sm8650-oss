@@ -118,7 +118,7 @@ void PerfTrace::recordSetup(const char* stage, uint64_t durationUs) {
     }
     std::lock_guard<std::mutex> lock(mMutex);
     for (auto& entry : mSetup) {
-        if (entry.first == stage) {
+        if (std::strcmp(entry.first, stage) == 0) {
             entry.second = durationUs;
             return;
         }
@@ -164,7 +164,10 @@ void PerfTrace::finish(int result) {
     line += " dropped=" + std::to_string(dropped);
 
     for (const auto& entry : mSetup) {
-        line += " setup_" + entry.first + "=" + std::to_string(entry.second);
+        line += " setup_";
+        line += entry.first;
+        line += "=";
+        line += std::to_string(entry.second);
     }
 
     line += " stages=";
