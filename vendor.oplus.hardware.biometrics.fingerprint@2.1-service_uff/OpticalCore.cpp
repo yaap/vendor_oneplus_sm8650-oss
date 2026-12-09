@@ -16,6 +16,7 @@
 
 #include <array>
 #include <chrono>
+#include <thread>
 #include <vector>
 
 namespace android {
@@ -40,6 +41,62 @@ uint64_t elapsedUs(std::chrono::steady_clock::time_point start) {
 bool taTransportLost(int ret) {
     return ret == kTaSendFailed || ret == kTaStaleCommand;
 }
+
+// Runs the UI-ready wait on a helper thread so pre-capture TA work (a fallback
+// AuthenticateStart, or EnrollTemperature) overlaps the panel handshake
+// instead of serializing ahead of it. The capture itself still runs only
+// after both the TA work and the UI-ready wait complete, so the panel gate
+// contract is unchanged. Falls back to a sequential wait when the thread
+// cannot be created; the destructor cancels and joins as a safety net, and
+// every caller joins explicitly before proceeding.
+class UiWaitThread {
+  public:
+    UiWaitThread() = default;
+    UiWaitThread(const UiWaitThread&) = delete;
+    UiWaitThread& operator=(const UiWaitThread&) = delete;
+    ~UiWaitThread() { cancelAndJoin(); }
+
+    void start(FingerprintCommon* common, int timeoutMs) {
+        mCommon = common;
+        mStarted = false;
+        mResult = -1;
+        try {
+            mThread = std::thread(
+                    [this, timeoutMs] { mResult = mCommon->waitUiready(timeoutMs); });
+            mStarted = true;
+        } catch (...) {
+            // Sequential wait is used instead; never let thread creation
+            // failure escape into the worker loop.
+            mStarted = false;
+        }
+    }
+
+    bool running() const { return mStarted; }
+
+    void cancelAndJoin() {
+        if (!mStarted) {
+            return;
+        }
+        if (mCommon != nullptr) {
+            mCommon->cancelUiready();
+        }
+        join();
+    }
+
+    int join() {
+        if (mStarted && mThread.joinable()) {
+            mThread.join();
+        }
+        mStarted = false;
+        return mResult;
+    }
+
+  private:
+    FingerprintCommon* mCommon = nullptr;
+    std::thread mThread;
+    int mResult = -1;
+    bool mStarted = false;
+};
 }  // namespace
 
 OpticalCore::OpticalCore(HalContext* context) : IFingerprintCore(context) {}
@@ -99,16 +156,27 @@ int OpticalCore::enrollDown() {
     mContext->device()->setGpioResetValue(1);
     mContext->perf().mark("enroll_enter");
 
+    // Overlap the temperature work with the UI-ready wait: the vendor sends
+    // EnrollTemperature before every enroll capture, and that round trip can
+    // run while the panel turns HBM on. Capture still waits for both.
+    FingerprintCommon* const common = mContext->common();
+    UiWaitThread uiWait;
+    if (common != nullptr) {
+        uiWait.start(common, kEnrollUireadyTimeoutMs);
+    }
+
     refreshTemperature();
     const int temperatureRet = setEnrollTemperature(mTemperature);
     if (temperatureRet != 0) {
+        uiWait.cancelAndJoin();
         mContext->perf().mark("abort");
         return abortEnroll(temperatureRet);
     }
     mContext->perf().mark("enroll_down");
 
-    if (mContext->common() != nullptr) {
-        const int uireadyRet = mContext->common()->waitUiready(kEnrollUireadyTimeoutMs);
+    if (common != nullptr) {
+        const int uireadyRet =
+                uiWait.running() ? uiWait.join() : common->waitUiready(kEnrollUireadyTimeoutMs);
         // A cancel wakes the wait so this worker can abort its TA state before
         // the cancellation signal acknowledges the framework. A timeout means
         // the touch was outside the sensor or lifted early; ignore it without
@@ -204,8 +272,10 @@ int OpticalCore::prepareAuthenticate() {
     }
     // AOSP starts the authentication operation before the finger arrives. The
     // TA start command only carries the temperature and panel brightness, so
-    // send it here and keep it off the touch path. A failure is retried by
-    // authenticateDown() when the touch actually arrives.
+    // send it here and keep it off the touch path. A non-transport failure is
+    // retried by authenticateDown() when the touch actually arrives (overlapped
+    // with the UI-ready wait); a transport failure is reported to the
+    // framework by the session layer and recovered by the controller.
     mAuthPrepared = false;
     const auto prearmStart = std::chrono::steady_clock::now();
     refreshTemperature();
@@ -239,15 +309,31 @@ int OpticalCore::authenticateDown() {
                 std::chrono::steady_clock::now().time_since_epoch().count());
         prepared = now - mAuthPreparedAtNs.load() <= kAuthPrearmMaxAgeNs;
     }
+
+    // The common path is already pre-armed during authenticate(), so no TA
+    // work remains before the UI wait. When the pre-arm did not run, failed,
+    // or went stale, send AuthenticateStart concurrently with the UI-ready
+    // wait on a helper thread instead of serializing it ahead of the panel
+    // handshake. Capture below still runs only after both complete. The
+    // fallback is kept as a safety net: a setup-time AuthenticateStart
+    // failure retries here rather than failing a prompt the user has
+    // already acknowledged with a touch.
+    FingerprintCommon* const common = mContext->common();
+    UiWaitThread uiWait;
+    if (common != nullptr && !prepared) {
+        uiWait.start(common, kAuthUireadyTimeoutMs);
+    }
     const int startRet = prepared ? 0 : authenticateStart();
     if (startRet != 0) {
+        uiWait.cancelAndJoin();
         mContext->perf().mark("abort");
         return abortAuth(startRet);
     }
     mContext->perf().mark("auth_start");
 
-    if (mContext->common() != nullptr) {
-        const int uireadyRet = mContext->common()->waitUiready(kAuthUireadyTimeoutMs);
+    if (common != nullptr) {
+        const int uireadyRet =
+                uiWait.running() ? uiWait.join() : common->waitUiready(kAuthUireadyTimeoutMs);
         // The same overlay handshake gates authentication. A failed wait must
         // not fall through to a capture. If the wait timed out, the touch was
         // outside the sensor area or lifted early; ignore it without aborting

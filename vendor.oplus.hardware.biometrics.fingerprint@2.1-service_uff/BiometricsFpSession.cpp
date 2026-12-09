@@ -438,16 +438,21 @@ ndk::ScopedAStatus BiometricsFpSession::authenticateInternal(
         LOG(ERROR) << "BiometricsFpSession: cannot start authentication: " << authRet;
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
-    mAcceptNotifications = true;
-    core->setWorkMode(WorkMode::Authenticate);
     // AOSP has already started authentication when the finger arrives. Give
-    // the TA its start command now; the touch path sends it as a fallback if
-    // this did not run.
+    // the TA its start command now, before accepting results or arming the
+    // work mode, so a dead transport fails the setup cleanly instead of
+    // leaving an armed operation waiting on a TA that is restarting. A
+    // non-transport failure keeps the previous behavior: the touch path
+    // retries AuthenticateStart, overlapped with the UI-ready wait.
     const int prepareRet = core->prepareAuthenticate();
     if (prepareRet == kTaSendFailed || prepareRet == kTaStaleCommand) {
         LOG(ERROR) << "BiometricsFpSession: TA failed while preparing authentication";
+        mAcceptNotifications = false;
+        core->setWorkMode(WorkMode::Idle);
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
+    mAcceptNotifications = true;
+    core->setWorkMode(WorkMode::Authenticate);
     setTouchRouting(true);
     mContext->perf().recordSetup("auth", elapsedUs(setupStart));
     if (out != nullptr) {
