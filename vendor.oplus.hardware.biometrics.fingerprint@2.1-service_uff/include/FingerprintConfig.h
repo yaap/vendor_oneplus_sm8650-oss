@@ -51,6 +51,12 @@ class FingerprintConfig {
 
     bool mHmacKeyGate = false;
 
+    // One-time TA identity/geometry publishes. They only need to succeed
+    // once per HAL lifetime; TA recovery re-queries only the runtime fields
+    // (log buffer and HMAC gate) that the fresh TA session needs again.
+    bool mBrightnessStrategyLoaded = false;
+    bool mIdentityLoaded = false;
+
     std::string mFactoryAlgoVersion;
     std::string mBaseInfo;
 };

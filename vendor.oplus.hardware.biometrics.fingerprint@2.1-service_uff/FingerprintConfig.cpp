@@ -258,70 +258,99 @@ int FingerprintConfig::taConfigInit(FpCa* ca) {
     if (query(TaConfigField::HmacKeyGate, 4, &response) == 0) {
         mHmacKeyGate = readU32(response, 0x38) != 0;
     }
-    if (query(TaConfigField::BrightnessStrategy, 0x20, &response) == 0) {
+
+    // The remaining fields are static device identity. They are published as
+    // persist properties exactly once per HAL lifetime; re-querying them on
+    // every TA recovery (the fresh TA needs only the runtime fields above)
+    // would just add round trips to the restart. A failed query leaves the
+    // flag clear so the next taConfigInit() retries it.
+    if (!mBrightnessStrategyLoaded &&
+        query(TaConfigField::BrightnessStrategy, 0x20, &response) == 0) {
         publishProperty("persist.vendor.fingerprint.brightness.strategy", fieldString(response));
+        mBrightnessStrategyLoaded = true;
     }
 
-    // The TA also carries the sensor identity and geometry. Publish it the way
-    // the vendor's FingerprintConfig::setIconType() does, and apply the same
-    // mapping the LineageOS SensorProps shim used, so the reported geometry is
-    // correct even when the persist partition holds no stock values.
-    std::string sensorType;
-    if (query(TaConfigField::SensorType, 0x20, &response) == 0) {
-        sensorType = fieldString(response);
-    }
-    if (!sensorType.empty()) {
-        mSensorType = sensorType;
-    }
-    publishProperty("persist.vendor.fingerprint.sensor_type", sensorType);
+    if (!mIdentityLoaded) {
+        // The TA also carries the sensor identity and geometry. Publish it the
+        // way the vendor's FingerprintConfig::setIconType() does, and apply
+        // the same mapping the LineageOS SensorProps shim used, so the
+        // reported geometry is correct even when the persist partition holds
+        // no stock values.
+        std::string sensorType;
+        if (query(TaConfigField::SensorType, 0x20, &response) == 0) {
+            sensorType = fieldString(response);
+        }
+        if (!sensorType.empty()) {
+            mSensorType = sensorType;
+        }
+        publishProperty("persist.vendor.fingerprint.sensor_type", sensorType);
 
-    std::string fpId;
-    if (query(TaConfigField::FpId, 0x20, &response) == 0) {
-        fpId = fieldString(response);
-    }
-    publishProperty("persist.vendor.fingerprint.fp_id", fpId);
+        std::string fpId;
+        if (query(TaConfigField::FpId, 0x20, &response) == 0) {
+            fpId = fieldString(response);
+        }
+        publishProperty("persist.vendor.fingerprint.fp_id", fpId);
 
-    if (mSensorType == "optical" || mSensorType == "ultrasonic") {
-        std::string iconSize;
-        std::string iconLocation;
-        std::string iconNumber;
-        std::string sensorLocation;
-        std::string sensorRotation;
-        std::string circleNumber;
-        if (query(TaConfigField::IconSize, 0x20, &response) == 0) {
-            iconSize = fieldString(response);
-        }
-        if (query(TaConfigField::IconLocation, 0x20, &response) == 0) {
-            iconLocation = fieldString(response);
-        }
-        if (query(TaConfigField::IconNumber, 0x20, &response) == 0) {
-            iconNumber = fieldString(response);
-        }
-        if (query(TaConfigField::SensorLocation, 0x20, &response) == 0) {
-            sensorLocation = fieldString(response);
-        }
-        if (query(TaConfigField::SensorRotation, 0x20, &response) == 0) {
-            sensorRotation = fieldString(response);
-        }
-        if (query(TaConfigField::CircleNumber, 0x20, &response) == 0) {
-            circleNumber = fieldString(response);
-        }
+        bool identityOk = !sensorType.empty();
+        if (mSensorType == "optical" || mSensorType == "ultrasonic") {
+            std::string iconSize;
+            std::string iconLocation;
+            std::string iconNumber;
+            std::string sensorLocation;
+            std::string sensorRotation;
+            std::string circleNumber;
+            bool geometryOk = true;
+            if (query(TaConfigField::IconSize, 0x20, &response) == 0) {
+                iconSize = fieldString(response);
+            } else {
+                geometryOk = false;
+            }
+            if (query(TaConfigField::IconLocation, 0x20, &response) == 0) {
+                iconLocation = fieldString(response);
+            } else {
+                geometryOk = false;
+            }
+            if (query(TaConfigField::IconNumber, 0x20, &response) == 0) {
+                iconNumber = fieldString(response);
+            } else {
+                geometryOk = false;
+            }
+            if (query(TaConfigField::SensorLocation, 0x20, &response) == 0) {
+                sensorLocation = fieldString(response);
+            } else {
+                geometryOk = false;
+            }
+            if (query(TaConfigField::SensorRotation, 0x20, &response) == 0) {
+                sensorRotation = fieldString(response);
+            } else {
+                geometryOk = false;
+            }
+            if (query(TaConfigField::CircleNumber, 0x20, &response) == 0) {
+                circleNumber = fieldString(response);
+            } else {
+                geometryOk = false;
+            }
 
-        publishProperty("persist.vendor.fingerprint.optical.iconsize", iconSize);
-        publishProperty("persist.vendor.fingerprint.optical.iconlocation", iconLocation);
-        publishProperty("persist.vendor.fingerprint.optical.iconnumber", iconNumber);
-        publishProperty("persist.vendor.fingerprint.optical.sensorlocation", sensorLocation);
-        publishProperty("persist.vendor.fingerprint.optical.sensorrotation", sensorRotation);
-        publishProperty("persist.vendor.fingerprint.optical.circlenumber", circleNumber);
+            publishProperty("persist.vendor.fingerprint.optical.iconsize", iconSize);
+            publishProperty("persist.vendor.fingerprint.optical.iconlocation", iconLocation);
+            publishProperty("persist.vendor.fingerprint.optical.iconnumber", iconNumber);
+            publishProperty("persist.vendor.fingerprint.optical.sensorlocation",
+                            sensorLocation);
+            publishProperty("persist.vendor.fingerprint.optical.sensorrotation",
+                            sensorRotation);
+            publishProperty("persist.vendor.fingerprint.optical.circlenumber", circleNumber);
 
-        const auto parts = android::base::Tokenize(sensorLocation, ":");
-        if (parts.size() >= 2) {
-            mSensorX = std::atoi(parts[0].c_str());
-            mSensorY = std::atoi(parts[1].c_str());
+            const auto parts = android::base::Tokenize(sensorLocation, ":");
+            if (parts.size() >= 2) {
+                mSensorX = std::atoi(parts[0].c_str());
+                mSensorY = std::atoi(parts[1].c_str());
+            }
+            if (!iconSize.empty()) {
+                mSensorRadius = std::atoi(iconSize.c_str()) / 2;
+            }
+            identityOk = identityOk && geometryOk;
         }
-        if (!iconSize.empty()) {
-            mSensorRadius = std::atoi(iconSize.c_str()) / 2;
-        }
+        mIdentityLoaded = identityOk;
     }
     return 0;
 }

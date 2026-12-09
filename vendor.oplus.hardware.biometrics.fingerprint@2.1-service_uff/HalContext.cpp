@@ -362,6 +362,7 @@ bool HalContext::recoverTa() {
         // A fresh TA session has no active group. Restore the last one so an
         // existing session's next enroll/authenticate targets the right store.
         if (!groupPath.empty()) {
+            mCore->invalidateActiveGroupCache();
             const int groupRet = mCore->setActiveGroup(groupId, groupPath.c_str());
             if (groupRet != 0) {
                 // The session bound this group when it was created and will

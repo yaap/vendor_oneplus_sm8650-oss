@@ -141,10 +141,25 @@ int IFingerprintCore::init() {
 }
 
 int IFingerprintCore::setActiveGroup(uint32_t groupId, const char* path) {
+    const size_t pathLength = path != nullptr ? strlen(path) : 0;
+    const bool hasPath = path != nullptr && pathLength <= 0x7f;
+    const char* const effectivePath = hasPath ? path : "";
+
+    // The same group stays bound across session recreation for a user; only
+    // send the command when the binding actually changes (or was invalidated
+    // by a TA restart).
+    {
+        std::lock_guard<std::mutex> lock(mGroupMutex);
+        if (mGroupBound &&
+            mGroupId.load(std::memory_order_relaxed) == groupId &&
+            std::strcmp(mGroupPath.data(), effectivePath) == 0) {
+            return 0;
+        }
+    }
+
     auto request = makeRequest(TaCmd::SetActiveGroup, 0x100);
     writeU32(request, 0x30, groupId);
-    const size_t pathLength = path != nullptr ? strlen(path) : 0;
-    if (path != nullptr && pathLength <= 0x7f) {
+    if (hasPath) {
         memcpy(request.data() + 0x34, path, pathLength);
     }
     const int ret = sendTa(request);
@@ -152,11 +167,17 @@ int IFingerprintCore::setActiveGroup(uint32_t groupId, const char* path) {
         mGroupId.store(groupId, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(mGroupMutex);
         std::memset(mGroupPath.data(), 0, mGroupPath.size());
-        if (path != nullptr && pathLength <= 0x7f) {
+        if (hasPath) {
             std::memcpy(mGroupPath.data(), path, pathLength);
         }
+        mGroupBound = true;
     }
     return ret;
+}
+
+void IFingerprintCore::invalidateActiveGroupCache() {
+    std::lock_guard<std::mutex> lock(mGroupMutex);
+    mGroupBound = false;
 }
 
 std::string IFingerprintCore::groupPath() const {

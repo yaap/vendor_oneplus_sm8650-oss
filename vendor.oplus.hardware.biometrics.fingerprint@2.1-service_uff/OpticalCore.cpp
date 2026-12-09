@@ -17,7 +17,6 @@
 #include <array>
 #include <chrono>
 #include <thread>
-#include <vector>
 
 namespace android {
 namespace fingerprint {
@@ -231,18 +230,11 @@ int OpticalCore::enrollDown() {
         mContext->perf().mark("save");
     }
 
-    if (remaining <= 0) {
-        // The vendor refreshes the enrollment list once the template is saved;
-        // the TA answers with what it stored.
-        std::vector<uint32_t> fingerIds;
-        const int enumerateRet = enumerate(&fingerIds);
-        if (enumerateRet != 0) {
-            LOG(ERROR) << "OpticalCore: enumeration after enroll failed: " << enumerateRet;
-        } else {
-            LOG(INFO) << "OpticalCore: enrollments after save: " << fingerIds.size();
-        }
-    }
-    mContext->perf().mark("enumerate");
+    // No enumeration on the completion path: its result was only logged, and
+    // the framework reconciles the enrollment list through
+    // enumerateEnrollments() itself. The save above is the command that
+    // makes the template durable; EnrollFinish below still closes the TA
+    // session before the framework sees remaining == 0.
 
     if (remaining <= 0) {
         // AIDL has no HIDL postEnroll() callback. Close the TA enrollment

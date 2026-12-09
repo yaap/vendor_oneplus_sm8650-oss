@@ -242,8 +242,10 @@ sensor, replacing it on a user switch, so no later command has to rebind:
 without the bind, a work-profile session would read and delete the primary
 user's templates. The framework reconciles its own records against
 that list and removes templates it does not know, which is how enrollments
-left behind by another ROM are cleaned up. A TA restart restores this group
-binding together with the rest of the TA state.
+left behind by another ROM are cleaned up. Rebinding the group that is
+already bound sends no TA command; the cache is invalidated by a TA restart.
+A TA restart restores this group binding together with the rest of the TA
+state.
 
 ---
 
@@ -296,7 +298,7 @@ callback has recorded a sender port id. Each event arrives as a 16-byte
 touch coordinates land in `out_buf`. Events the optical path uses:
 `TP_TOUCHDOWN=4`, `TP_TOUCHUP=5`, `UI_READY=6`, `UI_DISAPPEAR=7`. The reader
 blocks on the socket plus an eventfd, which teardown signals to break it out
-of the wait.
+of the wait, and drains every queued datagram per wakeup.
 
 Instrumentation: setting `persist.vendor.fingerprint.perf=1` emits one
 `Perf:` line per operation. It records the accepted touch source, kernel and
@@ -326,7 +328,10 @@ The worker waits for the panel driver's `UI_READY` event (posted by the
 reader) for up to 1000/500 ms; keeping the capture off the reader is what lets
 that event arrive while it waits. This event is the capture gate because it
 reports that the pressed icon and HBM are scanning. Capture starts immediately
-once the event is observed. The framework's `onUiReady` callback only says
+once the event is observed. Pre-capture TA work that cannot run at session
+setup — a fallback `AuthenticateStart`, or the per-touch `EnrollTemperature`
+— runs concurrently with that wait on a helper thread; capture still runs
+only after both the TA work and the event have completed. The framework's `onUiReady` callback only says
 that its overlay view is configured, so it does not post the latch. A timeout
 or cancel aborts the operation instead of capturing outside the overlay
 window. In the
@@ -352,8 +357,7 @@ matches. The matching `revokeChallenge()` sends `PostEnroll` (2010) to clear
 the challenge. Templates enrolled while this flow was wrong keep the zero user
 id and have to be enrolled again.
 
-A completed enrollment saves the template (`EnrollSaveTemplate`, 2009), then
-refreshes the enrollment list. AIDL has no HIDL `postEnroll()` callback, so the
+A completed enrollment saves the template (`EnrollSaveTemplate`, 2009). AIDL has no HIDL `postEnroll()` callback, so the
 HAL sends the equivalent `EnrollFinish` (2102) itself before the final
 enrollment-progress callback. This closes the TA enrollment session before the
 framework can react to `remaining == 0`; otherwise the next enrollment would
@@ -377,7 +381,7 @@ operation id. The optical core also sends `AuthenticateStart` (2013) when the
 framework starts authentication, because AOSP requests authentication before
 the finger arrives. The touch path only has to capture; if the pre-arm failed,
 or the touch arrives after the ten-second pre-arm window, it sends
-`AuthenticateStart` itself. Cancelling a session forwards `Cancel` (2019),
+`AuthenticateStart` itself, overlapped with the UI-ready wait. Cancelling a session forwards `Cancel` (2019),
 which aborts the operation inside the algorithm; a failed enroll ends the
 session with `EnrollFinish` (2102) and then cancels, a failed authenticate
 ends with `AuthenticateFinish` (2071) — the vendor's failure sequences. A
@@ -441,8 +445,11 @@ empty in this build) and a conditional GPIO-idle reset around the capture.
 component version derived from `/mnt/vendor/persist/fingerprint/`. At init it
 sends the TA base config (`0x834`) and queries the TA config fields (`0x835`):
 the log-buffer length, the HMAC-key gate, the brightness strategy, and the
-sensor identity and geometry. The log buffer is disabled unless
-`persist.vendor.fingerprint.talog` is enabled.
+sensor identity and geometry. The log buffer, HMAC gate and base config are
+runtime state and are restored on every TA recovery; the brightness strategy
+and identity/geometry fields are static device identity, published once per
+HAL lifetime and retried only while a query keeps failing. The log buffer is
+disabled unless `persist.vendor.fingerprint.talog` is enabled.
 
 The geometry is authoritative from the TA (selectors `0x0a`–`0x11`) and is
 published back to `persist.vendor.fingerprint.*` exactly as the vendor's

@@ -95,6 +95,10 @@ class IFingerprintCore {
     // after restarting the TA, because a fresh TA session starts with no group.
     uint32_t groupId() const { return mGroupId.load(std::memory_order_relaxed); }
     std::string groupPath() const;
+    // Forgets that the cached group is bound in the TA (its id/path are kept
+    // for groupId()/groupPath()). The recovery path calls this against the
+    // restarted TA so the next setActiveGroup() really sends the command.
+    void invalidateActiveGroupCache();
 
     // High level UDFPS entry points invoked from the touch handler. Provided by
     // the sensor core (OpticalCore).
@@ -131,6 +135,9 @@ class IFingerprintCore {
     std::atomic<uint32_t> mGroupId{0};
     mutable std::mutex mGroupMutex;
     std::array<char, 0x80> mGroupPath = {};
+    // Guarded by mGroupMutex; true only between a successful SetActiveGroup
+    // and invalidateActiveGroupCache().
+    bool mGroupBound = false;
     int32_t mTemperature = 1000;
     std::atomic<bool> mCancelled = false;
     std::mutex mMutex;
