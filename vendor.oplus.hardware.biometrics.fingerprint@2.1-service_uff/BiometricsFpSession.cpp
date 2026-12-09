@@ -246,8 +246,8 @@ void BiometricsFpSession::notify(const FingerprintMsg& message) {
             // zero value means the stored template never got the Gatekeeper
             // SID from the enrollment token, and the app's crypto operation
             // will fail even though the fingerprint matched.
-            LOG(INFO) << "BiometricsFpSession: auth token userId=" << hat.userId
-                      << " authId=" << hat.authenticatorId;
+            LOG(VERBOSE) << "BiometricsFpSession: auth token userId=" << hat.userId
+                         << " authId=" << hat.authenticatorId;
             if (message.fid != 0) {
                 mCallback->onAuthenticationSucceeded(static_cast<int32_t>(message.fid), hat);
             } else {
@@ -387,8 +387,8 @@ ndk::ScopedAStatus BiometricsFpSession::enroll(const HardwareAuthToken& hat,
     // The challenge was generated and returned to the framework by
     // generateChallenge(); do not call PreEnroll again here or the TA will
     // compare the auth token against a different challenge.
-    LOG(INFO) << "BiometricsFpSession: enroll token userId=" << hat.userId
-              << " challenge=" << hat.challenge;
+    LOG(VERBOSE) << "BiometricsFpSession: enroll token userId=" << hat.userId
+                 << " challenge=" << hat.challenge;
     const int enrollRet =
             core->enroll(toTaAuthToken(hat), static_cast<uint32_t>(mUserId));
     if (enrollRet != 0) {

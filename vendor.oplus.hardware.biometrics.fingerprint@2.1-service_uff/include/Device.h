@@ -74,6 +74,12 @@ class Device {
     // the write goes through the touch service.
     int mTpFd = -1;
     std::mutex mTpMutex;
+    // Guarded by mTpMutex: last successfully routed state, and whether
+    // open(kTpPath) has already failed (the touch service owns it on this
+    // platform, so retrying the open every transition is a wasted syscall).
+    bool mTpStateKnown = false;
+    bool mTpEnabled = false;
+    bool mTpProcUnreachable = false;
     std::atomic<bool> mRunning = false;
     std::thread mEventThread;
     EventCallback mCallback;

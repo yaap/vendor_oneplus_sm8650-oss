@@ -18,7 +18,6 @@
 #include <cstring>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace android {
 namespace fingerprint {
@@ -271,7 +270,7 @@ int QseeCa::sendHmacKeyToFpta() {
         return -1;
     }
 
-    std::vector<uint8_t> keymasterResp(kKeymasterRespSize, 0);
+    std::array<uint8_t, kKeymasterRespSize> keymasterResp = {};
     uint32_t request[2] = {kKeymasterCmd, kKeymasterSub};
     const int ret = QSEECom_send_cmd(keymasterHandle, request, sizeof(request), keymasterResp.data(),
                                      kKeymasterRespSize);

@@ -88,6 +88,9 @@ int Device::close() {
             ::close(mTpFd);
             mTpFd = -1;
         }
+        mTpStateKnown = false;
+        mTpEnabled = false;
+        mTpProcUnreachable = false;
     }
     return 0;
 }
@@ -154,6 +157,16 @@ int Device::cleanTouchStatus() {
 }
 
 int Device::setTpEnabled(bool enable) {
+    // A redundant disable (cancel already disabled routing, then close()
+    // disables again) needs no hardware work at all. Redundant enables are
+    // not skipped: the clean below drops any touch latched on the way in.
+    {
+        std::lock_guard<std::mutex> lock(mTpMutex);
+        if (!enable && mTpStateKnown && !mTpEnabled) {
+            return 0;
+        }
+    }
+
     // The panel is held while the mode is changed, as the vendor service does,
     // and any touch it latched on the way in is dropped.
     holdWakeLock(true);
@@ -164,8 +177,13 @@ int Device::setTpEnabled(bool enable) {
     int ret = -1;
     {
         std::lock_guard<std::mutex> lock(mTpMutex);
-        if (mTpFd < 0) {
+        if (mTpFd < 0 && !mTpProcUnreachable) {
             mTpFd = ::open(kTpPath, O_WRONLY | O_CLOEXEC);
+            if (mTpFd < 0) {
+                mTpProcUnreachable = true;
+                LOG(VERBOSE) << "Device: " << kTpPath << " is not reachable ("
+                             << strerror(errno) << "), routing through the touch service";
+            }
         }
         if (mTpFd >= 0) {
             char value[4] = {};
@@ -179,9 +197,14 @@ int Device::setTpEnabled(bool enable) {
                 mTpFd = -1;
             }
         } else {
-            LOG(VERBOSE) << "Device: " << kTpPath << " is not reachable (" << strerror(errno)
-                         << "), routing through the touch service";
             ret = TouchAidl::instance().writeNode(kTpNodeFlag, enable ? 1 : 0);
+        }
+        if (ret == 0) {
+            mTpStateKnown = true;
+            mTpEnabled = enable;
+        } else {
+            // Unknown state: the next call performs the full transition again.
+            mTpStateKnown = false;
         }
     }
 
