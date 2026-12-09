@@ -180,7 +180,9 @@ void PerfTrace::finish(int result) {
                 line += ",";
             }
             first = false;
-            line += stage.name + "=" + std::to_string(stage.durationUs);
+            line += stage.name;
+            line += "=";
+            line += std::to_string(stage.durationUs);
         }
     }
 
