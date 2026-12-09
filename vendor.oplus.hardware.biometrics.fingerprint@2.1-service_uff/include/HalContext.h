@@ -114,6 +114,9 @@ class HalContext {
     std::atomic<bool> mReuseUiready{false};
 
     TaName mTaName = TaName::UffGx;
+    // True once a TA variant loaded successfully; recovery then tries that
+    // variant first instead of re-probing the ones before it.
+    bool mTaSelected = false;
     bool mInitialized = false;
 
     std::thread mWorkThread;

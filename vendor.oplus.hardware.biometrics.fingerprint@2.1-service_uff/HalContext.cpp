@@ -52,7 +52,21 @@ int HalContext::selectAndStartTa() {
         }
     }
 
-    for (TaName candidate : kCandidates) {
+    // On recovery, start from the variant that loaded last time; the full
+    // candidate order remains the fallback within this same loop.
+    constexpr size_t kCandidateCount = sizeof(kCandidates) / sizeof(kCandidates[0]);
+    size_t startIndex = 0;
+    if (mTaSelected) {
+        for (size_t i = 0; i < kCandidateCount; ++i) {
+            if (kCandidates[i] == mTaName) {
+                startIndex = i;
+                break;
+            }
+        }
+    }
+
+    for (size_t n = 0; n < kCandidateCount; ++n) {
+        const TaName candidate = kCandidates[(startIndex + n) % kCandidateCount];
         const std::string_view ta = taNameToString(candidate);
         if (ta.empty()) {
             continue;
@@ -79,6 +93,7 @@ int HalContext::selectAndStartTa() {
         LOG(INFO) << "HalContext: attempting to load TA " << ta << " (found in " << foundPath << ")";
         if (mCa->startTa(candidate) == 0) {
             mTaName = candidate;
+            mTaSelected = true;
             LOG(INFO) << "HalContext: successfully loaded TA " << ta;
             return 0;
         }

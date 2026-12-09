@@ -216,10 +216,15 @@ int FingerprintConfig::taConfigInit(FpCa* ca) {
     writeU32(base, 0x00, kModuleFingerprint);
     writeU32(base, 0x04, static_cast<uint32_t>(TaCmd::SetBaseConfig));
 
-    writeField(base, kBaseConfigProjectOffset, readProjectName());
-    writeField(base, kBaseConfigLcdOffset, readLcdType());
-    writeField(base, kBaseConfigLockStateOffset,
-               Utils::getProperty("ro.boot.vbmeta.device_state", ""));
+    if (!mBaseFieldsCached) {
+        mBaseProject = readProjectName();
+        mBaseLcd = readLcdType();
+        mBaseLockState = Utils::getProperty("ro.boot.vbmeta.device_state", "");
+        mBaseFieldsCached = true;
+    }
+    writeField(base, kBaseConfigProjectOffset, mBaseProject);
+    writeField(base, kBaseConfigLcdOffset, mBaseLcd);
+    writeField(base, kBaseConfigLockStateOffset, mBaseLockState);
 
     const int ret = ca->sendCommand(base);
     if (ret != 0) {

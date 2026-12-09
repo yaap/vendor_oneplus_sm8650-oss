@@ -57,6 +57,15 @@ class FingerprintConfig {
     bool mBrightnessStrategyLoaded = false;
     bool mIdentityLoaded = false;
 
+    // TA base-config identifiers, resolved once per HAL lifetime. The
+    // project name, panel type and boot lock state cannot change after
+    // boot, so TA recovery resends the cached strings instead of
+    // re-reading properties and /proc/devinfo/lcd.
+    std::string mBaseProject;
+    std::string mBaseLcd;
+    std::string mBaseLockState;
+    bool mBaseFieldsCached = false;
+
     std::string mFactoryAlgoVersion;
     std::string mBaseInfo;
 };

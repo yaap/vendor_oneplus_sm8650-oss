@@ -66,6 +66,9 @@ class IFingerprintCore {
     int enrollSaveTemplate();
     int enrollFinish();
     int getAuthenticatorId(uint64_t* authenticatorId);
+    // Drops the cached authenticator id. Called whenever the template set
+    // changes (enroll save, finger removal) or the TA session restarts.
+    void invalidateAuthenticatorIdCache();
     int getFeature(WorkMode mode, uint32_t arg, int32_t* result);
     int captureImg(WorkMode mode, uint32_t retryIndex, CaptureResult* result);
     // Tells the TA that the finger is off the sensor while it is still working
@@ -138,6 +141,11 @@ class IFingerprintCore {
     // Guarded by mGroupMutex; true only between a successful SetActiveGroup
     // and invalidateActiveGroupCache().
     bool mGroupBound = false;
+    // Authenticator id cache, keyed by the group it was queried under: the
+    // TA answers for the bound group, so a user switch must re-query.
+    std::atomic<uint64_t> mCachedAuthenticatorId{0};
+    std::atomic<uint32_t> mCachedAuthenticatorIdGroup{0};
+    std::atomic<bool> mAuthenticatorIdCached{false};
     int32_t mTemperature = 1000;
     std::atomic<bool> mCancelled = false;
     std::mutex mMutex;

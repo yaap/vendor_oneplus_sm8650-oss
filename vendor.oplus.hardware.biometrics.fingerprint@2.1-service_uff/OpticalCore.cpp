@@ -228,6 +228,8 @@ int OpticalCore::enrollDown() {
             return abortEnroll(saveRet);
         }
         mContext->perf().mark("save");
+        // Template set changed; the TA authenticator id may have changed too.
+        invalidateAuthenticatorIdCache();
     }
 
     // No enumeration on the completion path: its result was only logged, and

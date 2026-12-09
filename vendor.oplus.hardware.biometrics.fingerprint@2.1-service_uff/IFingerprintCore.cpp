@@ -107,6 +107,10 @@ int IFingerprintCore::writeCalibrationData(const std::vector<uint8_t>& data) {
 int IFingerprintCore::init() {
     std::lock_guard<std::mutex> lock(mMutex);
 
+    // Re-query the authenticator id against this TA session (this also runs
+    // on the recovery path, where the previous session is gone).
+    invalidateAuthenticatorIdCache();
+
     auto request = makeRequest(TaCmd::Init, 0x1c0);
     const int ret = sendTa(request);
     if (ret != 0) {
@@ -245,14 +249,34 @@ int IFingerprintCore::enrollFinish() {
 }
 
 int IFingerprintCore::getAuthenticatorId(uint64_t* authenticatorId) {
+    // The TA answers for the currently bound group, and the session layer
+    // serializes bind vs. query, so the group captured here is the one the
+    // command below runs against.
+    const uint32_t groupId = mGroupId.load(std::memory_order_relaxed);
+    if (mAuthenticatorIdCached.load(std::memory_order_acquire) &&
+        mCachedAuthenticatorIdGroup.load(std::memory_order_relaxed) == groupId) {
+        if (authenticatorId != nullptr) {
+            *authenticatorId = mCachedAuthenticatorId.load(std::memory_order_relaxed);
+        }
+        return 0;
+    }
     auto request = makeRequest(TaCmd::GetAuthenticatorId, 0x80);
     const int ret = sendTa(request);
-    if (ret == 0 && authenticatorId != nullptr) {
+    if (ret == 0) {
         uint64_t id = 0;
         memcpy(&id, request.data() + 0x78, sizeof(id));
-        *authenticatorId = id;
+        mCachedAuthenticatorIdGroup.store(groupId, std::memory_order_relaxed);
+        mCachedAuthenticatorId.store(id, std::memory_order_relaxed);
+        mAuthenticatorIdCached.store(true, std::memory_order_release);
+        if (authenticatorId != nullptr) {
+            *authenticatorId = id;
+        }
     }
     return ret;
+}
+
+void IFingerprintCore::invalidateAuthenticatorIdCache() {
+    mAuthenticatorIdCached.store(false, std::memory_order_release);
 }
 
 int IFingerprintCore::getFeature(WorkMode mode, uint32_t arg, int32_t* result) {
@@ -413,6 +437,9 @@ int IFingerprintCore::removeSingleFinger(uint32_t groupId, uint32_t fingerId, ui
     const int ret = sendTa(request);
     if (ret != 0) {
         LOG(ERROR) << "IFingerprintCore: remove failed: " << ret;
+    } else {
+        // Template set changed; the TA authenticator id may have changed too.
+        invalidateAuthenticatorIdCache();
     }
     if (mNotify != nullptr) {
         mNotify->notifyRemove(groupId, fingerId, remaining);
